@@ -14,7 +14,7 @@ final class CardSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
 
     let session = AVCaptureSession()
     private weak var engine: Engine?
-    private(set) var audioOut: AVCaptureAudioPreviewOutput?
+    private(set) var audioOut: DelayedAudio?
     private(set) var summary = ""
 
     // MARK: Finding devices
@@ -90,7 +90,8 @@ final class CardSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         guard session.canAddOutput(out) else { session.commitConfiguration(); throw EngineError("cannot read video from \(device.localizedName)") }
         session.addOutput(out)
 
-        // Sound: the card also appears as a separate audio input; play it straight through to the Mac's output.
+        // Sound: the card also appears as a separate audio input. It is played held back by the picture's delay
+        // (see DelayedAudio), not straight through, so it does not run ahead of the picture.
         // macOS does not always link the two, so fall back to matching by name or by USB vendor and product ID
         // (seen on a real card: video ID ending "345f2131", audio model ID containing "345F:2131").
         audioOut = nil
@@ -105,14 +106,16 @@ final class CardSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
                 }
         if let a = audioDev, let ai = try? AVCaptureDeviceInput(device: a), session.canAddInput(ai) {
             session.addInput(ai)
-            let ap = AVCaptureAudioPreviewOutput(); ap.volume = 1
-            if session.canAddOutput(ap) { session.addOutput(ap); audioOut = ap; summary += "; sound from \(a.localizedName)" }
+            let da = DelayedAudio(session: session) { [weak engine] in engine?.pictureDelay ?? 0 }
+            let ao = AVCaptureAudioDataOutput(); ao.audioSettings = DelayedAudio.captureSettings
+            ao.setSampleBufferDelegate(da, queue: da.queue)
+            if session.canAddOutput(ao) { session.addOutput(ao); audioOut = da; summary += "; sound from \(a.localizedName), delayed to match the picture" }
         } else { summary += "; no sound device found for it" }
         session.commitConfiguration()
         session.startRunning()
     }
 
-    func stop() { if session.isRunning { session.stopRunning() } }
+    func stop() { if session.isRunning { session.stopRunning() }; audioOut?.stop() }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sb: CMSampleBuffer, from connection: AVCaptureConnection) {
         guard let pb = CMSampleBufferGetImageBuffer(sb) else { return }

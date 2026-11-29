@@ -48,6 +48,10 @@ final class Engine {
     private var brightness = 0.0
     private var interpMs: [Double] = [], delayMs: [Double] = [], showGaps: [Double] = [], upMs: [Double] = [], arriveMs: [Double] = []
     private var lastShown = 0.0
+    private var smoothDelay = 0.0
+    /// Smoothed time from a real frame's capture to its hand-over to the display, in seconds (0 until known).
+    /// The sound is held back by this much so it stays in step with the picture.
+    var pictureDelay: Double { lock.lock(); defer { lock.unlock() }; return smoothDelay }
 
     /// Optional per-frame CSV for offline analysis (see scripts/analyze-frames.py).
     var frameLog: FileHandle?
@@ -249,7 +253,11 @@ final class Engine {
         lock.lock()
         nShown += 1
         if probe != nil { probeHanded += 1 }
-        if let c = capturedAt { delayMs.append((t - c) * 1000) }
+        if let c = capturedAt {
+            delayMs.append((t - c) * 1000)
+            let d = t - c
+            if d > 0, d < 0.3 { smoothDelay = smoothDelay == 0 ? d : smoothDelay * 0.95 + d * 0.05 }
+        }
         if lastShown > 0 { showGaps.append((t - lastShown) * 1000) }
         lastShown = t
         lock.unlock()

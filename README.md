@@ -173,8 +173,8 @@ test pattern, no console or card involved). That checks the app copes; it says n
 
 ### Known rough edges
 
-- **Sound is not delayed to match the picture.** Frame generation holds the picture back about 30 ms and the
-  sound plays straight through, so sound is slightly ahead.
+- **Sound is delayed to match the picture,** by the picture's measured delay, updated as it changes. When that
+  delay shifts by more than 5 ms (switching modes, for example) the sound catches up and may click once.
 - **A black picture** usually means the console is sending copy-protected video. The app says so after a few
   seconds; the fix is in the console's settings (HDCP off on a PlayStation).
 - **Text and the minimap can smear** for a frame during fast motion. The interpolator treats the HUD like any
