@@ -36,8 +36,8 @@ let small = FrameGenerator(); precondition(small.start(width: 1280, height: 720)
 var pT = 0.0, pS = 0.0, pR = 0.0, seamT = 0.0, seamS = 0.0, n = 0
 for i in stride(from: 0, to: real.count - 2, by: 3) {
   let r0 = tiled.copy(real[i])!, r1 = real[i+1], r2 = tiled.copy(real[i+2])!
-  guard let gT = tiled.interpolate(previous: r0, at: 0, current: r2, at: 1)?.frame else { print("tiled fail"); continue }
-  guard let gs = small.interpolate(previous: scaled(r0, 1280, 720), at: 0, current: scaled(r2, 1280, 720), at: 1)?.frame else { print("small fail"); continue }
+  guard let gT = tiled.interpolate(previous: r0, at: 0, current: r2, at: 1)?.frames.first else { print("tiled fail"); continue }
+  guard let gs = small.interpolate(previous: scaled(r0, 1280, 720), at: 0, current: scaled(r2, 1280, 720), at: 1)?.frames.first else { print("small fail"); continue }
   let gS = scaled(gs, 1920, 1080)
   pT += psnr(gT, r1); pS += psnr(gS, r1); pR += psnr(r0, r1); seamT += seamRatio(gT, r1); seamS += seamRatio(gS, r1); n += 1
   if n == 4 { // save crops around the frame centre for eyeballing

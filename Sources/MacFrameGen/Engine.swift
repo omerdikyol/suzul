@@ -152,31 +152,31 @@ final class Engine {
         lock.lock(); nReal += 1; arriveMs.append((now - cap) * 1000); if bright >= 0 { brightness = bright }; lock.unlock()
         record("A,R,%.4f,%.4f,%.2f\n", now, cap, diff)
 
-        // Generate the halfway frame, unless the source is already faster than about 45 fps (gap under 22 ms,
-        // nothing to add) or there was a long pause (gap over 120 ms, the two frames are unrelated).
-        var mid: CVPixelBuffer?
+        // Generate the in-between frames (one, or three for 120 fps), unless the source is already faster than about
+        // 45 fps (gap under 22 ms, nothing to add) or there was a long pause (gap over 120 ms, the frames are unrelated).
+        var mids: [CVPixelBuffer] = []
         if genOn, let p = prev, gap < 0.12, gap > 0.022,
            let r = generator.interpolate(previous: p, at: prevArrive, current: cur, at: now) {
-            lock.lock(); interpMs.append(r.seconds * 1000); if r.frame == nil { nFail += 1 }; lock.unlock()
-            mid = r.frame
+            lock.lock(); interpMs.append(r.seconds * 1000); if r.frames.isEmpty { nFail += 1 }; lock.unlock()
+            mids = r.frames
         }
         prev = cur; prevArrive = now; prevCap = cap
-        tagBT709(cur); if let mid { tagBT709(mid) }
+        tagBT709(cur); mids.forEach(tagBT709)
 
         // Upscale before the frames are scheduled, so its cost is part of the planned delay and not a late surprise.
         var curS = cur
         lock.lock(); let ow = outW, oh = outH; lock.unlock()
         if upscaleOn, let up = upscaler, ow > width, oh > height {
             let t0 = hostNow()
-            let frames = (mid.map { [$0] } ?? []) + [cur]
+            let frames = mids + [cur]
             up.sharpen = sharpenOn ? 0.5 : 0
             let done = up.run(frames, outW: ow, outH: oh)
             var failed = 0
-            if mid != nil { if let u = done[0] { mid = u } else { failed += 1 } }
+            for i in mids.indices { if let u = done[i] { mids[i] = u } else { failed += 1 } }
             if let u = done[frames.count - 1] { curS = u } else { failed += 1 }
             lock.lock(); upMs.append((hostNow() - t0) * 1000); nUpFail += failed; lock.unlock()
         }
-        lock.lock(); if mid != nil { nGen += 1 }; lock.unlock()
+        lock.lock(); nGen += mids.count; lock.unlock()
 
         if !genOn {
             showQ.async { self.show(curS, capturedAt: cap) }
@@ -186,17 +186,20 @@ final class Engine {
             // A high percentile of the last 60 pairs is used, not a maximum: one slow start-up frame otherwise
             // kept the delay inflated for many seconds. 90th percentile + 1 ms measured 3 ms less delay than
             // 95th + 3 ms with about 2% of generated frames missing their slot, each shown as soon as it was ready.
-            let half = min(max(interval * 0.5, 1.0 / 240.0), 1.0 / 20.0)
+            // `lead`: how far before its real frame the first generated frame is shown (half the gap with one,
+            // three quarters with three), so the delay has to cover it.
+            let n = Double(generator.framesBetween), share = n / (n + 1)
+            let lead = min(max(interval * share, 1.0 / 240.0), 0.1 * share)
             let ready = hostNow() - cap
             if ready > 0, ready < 0.2 {
                 readyHist.append(ready); if readyHist.count > 60 { readyHist.removeFirst() }
                 let v = readyHist.sorted(); readyEst = v[min(v.count - 1, Int(Double(v.count) * 0.90))]
             }
-            latency += ((readyEst + 0.001 + half) - latency) * 0.1
+            latency += ((readyEst + 0.001 + lead) - latency) * 0.1
             var tReal = cap + latency
             var floor = max(hostNow(), lastSched + 0.004)
-            if let m = mid {
-                let want = tReal - min(gap, 0.1) * 0.5
+            for (k, m) in mids.enumerated() {
+                let want = tReal - min(gap, 0.1) * (1 - Double(k + 1) / Double(mids.count + 1))
                 if want < floor - 0.001 { lock.lock(); nLateGen += 1; lock.unlock() }
                 let tM = max(want, floor)
                 showAt(m, tM, capturedAt: nil, kind: "G")
@@ -205,10 +208,10 @@ final class Engine {
             tReal = max(tReal, floor)
             showAt(curS, tReal, capturedAt: cap, kind: "R")
             lastSched = tReal
-        } else if let m = mid {
-            let step = min(max(interval / 2, 1.0 / 240.0), 1.0 / 30.0)
-            showQ.async { self.show(m, capturedAt: nil, kind: "G") }
-            showQ.asyncAfter(deadline: .now() + step) { self.show(curS, capturedAt: cap) }
+        } else if !mids.isEmpty {
+            let step = min(max(interval / Double(mids.count + 1), 1.0 / 240.0), 1.0 / 30.0)
+            for (k, m) in mids.enumerated() { showQ.asyncAfter(deadline: .now() + step * Double(k)) { self.show(m, capturedAt: nil, kind: "G") } }
+            showQ.asyncAfter(deadline: .now() + step * Double(mids.count)) { self.show(curS, capturedAt: cap) }
         } else {
             showQ.async { self.show(curS, capturedAt: cap) }
         }

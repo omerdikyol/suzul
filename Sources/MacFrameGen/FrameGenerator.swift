@@ -19,6 +19,10 @@ final class FrameGenerator {
     private(set) var tiled = false
     /// Off (`--no-tiles`): skip tiling and shrink the frame instead. For comparing the two.
     var allowTiles = true
+    /// Generated frames between each pair of real ones: 1 (30 -> 60 fps) or 3 (30 -> 120 fps). Takes effect on
+    /// the next `start`. With 3 the frame is never tiled: measured on the M4, three frames per pair took 38.6 ms
+    /// over four 1080p tiles, more than the 33 ms between real frames, against 9.9 ms at 720p.
+    var framesBetween = 1
     private var processor: VTFrameProcessor?
     private var sourcePool: CVPixelBufferPool?, outputPool: CVPixelBufferPool?   // full frame size
     private var tileSrcPool: CVPixelBufferPool?, tileOutPool: CVPixelBufferPool?  // tile size, tiled mode only
@@ -52,7 +56,7 @@ final class FrameGenerator {
             if trialRun() { return true }
             stop()
         }
-        if allowTiles, startTiled(width: w, height: h) { return true }
+        if framesBetween == 1, allowTiles, startTiled(width: w, height: h) { return true }
         let k = min(1.0, (Double(Self.fallbackPixels) / Double(w * h)).squareRoot())
         guard k < 1 else { return false }
         return start(width: Int(Double(w) * k + 1e-6) / 16 * 16, height: Int(Double(h) * k + 1e-6) / 2 * 2)
@@ -82,11 +86,13 @@ final class FrameGenerator {
     private func openSession(width w: Int, height h: Int, steps: Int) -> (VTFrameProcessor, VTLowLatencyFrameInterpolationConfiguration, Int)? {
         var w = w
         for _ in 0..<steps {
-            if let cfg = VTLowLatencyFrameInterpolationConfiguration(frameWidth: w, frameHeight: h, numberOfInterpolatedFrames: 1) {
+            // numberOfInterpolatedFrames 2 offers the points 1/4, 1/2 and 3/4.
+            if let cfg = VTLowLatencyFrameInterpolationConfiguration(frameWidth: w, frameHeight: h, numberOfInterpolatedFrames: framesBetween == 1 ? 1 : 2) {
                 let p = VTFrameProcessor()
                 if (try? p.startSession(configuration: cfg)) != nil {
                     if let src = makePool(cfg.sourcePixelBufferAttributes, w, h), let dst = makePool(cfg.destinationPixelBufferAttributes, w, h),
-                       let a = newBuffer(src), let b = newBuffer(src), let o = newBuffer(dst), Self.run(p, a, 0, b, 1.0 / 30.0, [o]) {
+                       let a = newBuffer(src), let b = newBuffer(src), case let outs = (0..<framesBetween).compactMap({ _ in newBuffer(dst) }),
+                       outs.count == framesBetween, Self.run(p, a, 0, b, 1.0 / 30.0, outs) {
                         return (p, cfg, w)
                     }
                     p.endSession()
@@ -114,14 +120,17 @@ final class FrameGenerator {
         return dst
     }
 
-    /// Generates the frame halfway between `previous` and `current`. Blocks until it is done.
-    /// Returns nil if the request could not be made at all; otherwise the time taken and the frame (nil on failure).
-    func interpolate(previous: CVPixelBuffer, at tPrev: Double, current: CVPixelBuffer, at tCur: Double) -> (frame: CVPixelBuffer?, seconds: Double)? {
+    /// Generates the `framesBetween` frames evenly spaced between `previous` and `current`, in time order.
+    /// Blocks until done. Returns nil if the request could not be made at all; otherwise the time taken and the
+    /// frames (empty on failure).
+    func interpolate(previous: CVPixelBuffer, at tPrev: Double, current: CVPixelBuffer, at tCur: Double) -> (frames: [CVPixelBuffer], seconds: Double)? {
         guard let processor, let pool = outputPool, let out = newBuffer(pool) else { return nil }
         let t0 = hostNow()
         guard tiled else {
-            let ok = Self.run(processor, previous, tPrev, current, tCur, [out])
-            return (ok ? out : nil, hostNow() - t0)
+            let outs = [out] + (1..<max(1, framesBetween)).compactMap { _ in newBuffer(pool) }
+            guard outs.count == framesBetween else { return nil }
+            let ok = Self.run(processor, previous, tPrev, current, tCur, outs)
+            return (ok ? outs : [], hostNow() - t0)
         }
         guard let sp = tileSrcPool, let op = tileOutPool else { return nil }
         var parts: [(Tile, CVPixelBuffer, CVPixelBuffer, CVPixelBuffer)] = []
@@ -134,22 +143,24 @@ final class FrameGenerator {
         // One after another: submitting all four before waiting measured the same, 13 ms for the whole frame.
         var failed = false
         for (_, a, b, o) in parts where !failed { failed = !Self.run(processor, a, tPrev, b, tCur, [o]) }
-        if failed { return (nil, hostNow() - t0) }
+        if failed { return ([], hostNow() - t0) }
         for (t, _, _, o) in parts {
             Self.copyRect(from: o, t.x0 - t.x, t.y0 - t.y, to: out, t.x0, t.y0, width: t.x1 - t.x0, height: t.y1 - t.y0)
         }
-        return (out, hostNow() - t0)
+        return ([out], hostNow() - t0)
     }
 
     private static func params(_ prev: CVPixelBuffer, _ tPrev: Double, _ cur: CVPixelBuffer, _ tCur: Double, _ out: [CVPixelBuffer]) -> VTLowLatencyFrameInterpolationParameters? {
         guard let pf = VTFrameProcessorFrame(buffer: prev, presentationTimeStamp: CMTime(seconds: tPrev, preferredTimescale: 90000)),
               let cf = VTFrameProcessorFrame(buffer: cur, presentationTimeStamp: CMTime(seconds: tCur, preferredTimescale: 90000)),
-              let of = VTFrameProcessorFrame(buffer: out[0], presentationTimeStamp: CMTime(seconds: tPrev + (tCur - tPrev) * 0.5, preferredTimescale: 90000))
+              case let phases = (1...out.count).map({ Float($0) / Float(out.count + 1) }),
+              case let ofs = zip(out, phases).compactMap({ VTFrameProcessorFrame(buffer: $0, presentationTimeStamp: CMTime(seconds: tPrev + (tCur - tPrev) * Double($1), preferredTimescale: 90000)) }),
+              ofs.count == out.count
         else { return nil }
-        return VTLowLatencyFrameInterpolationParameters(sourceFrame: cf, previousFrame: pf, interpolationPhase: [0.5], destinationFrames: [of])
+        return VTLowLatencyFrameInterpolationParameters(sourceFrame: cf, previousFrame: pf, interpolationPhase: phases, destinationFrames: ofs)
     }
 
-    /// One interpolation into `out[0]`, waited for. True on success.
+    /// One interpolation into every buffer of `out` (evenly spaced points), waited for. True on success.
     private static func run(_ p: VTFrameProcessor, _ prev: CVPixelBuffer, _ tPrev: Double, _ cur: CVPixelBuffer, _ tCur: Double, _ out: [CVPixelBuffer]) -> Bool {
         guard let params = params(prev, tPrev, cur, tCur, out) else { return false }
         let sem = DispatchSemaphore(value: 0)
@@ -176,7 +187,7 @@ final class FrameGenerator {
 
     private func trialRun() -> Bool {
         guard let a = newSourceBuffer(), let b = newSourceBuffer() else { return false }
-        return interpolate(previous: a, at: 0, current: b, at: 1.0 / 30.0)?.frame != nil
+        return interpolate(previous: a, at: 0, current: b, at: 1.0 / 30.0)?.frames.isEmpty == false
     }
 
     private func makePool(_ attrs: [String: Any], _ w: Int, _ h: Int) -> CVPixelBufferPool? {

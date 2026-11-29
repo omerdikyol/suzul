@@ -27,7 +27,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private let defaults = UserDefaults.standard
 
     private enum Key {
-        static let gen = "frameGeneration", upscale = "upscaler", sharpen = "sharpen", turbo = "turbo", even = "evenPacing", display = "showDisplay", detail = "detailedStats", device = "deviceID"
+        static let gen = "frameGeneration", upscale = "upscaler", sharpen = "sharpen", fps120 = "fps120", turbo = "turbo", even = "evenPacing", display = "showDisplay", detail = "detailedStats", device = "deviceID"
     }
     private static let noCard = "No capture card found.\n\nPlug in a USB HDMI capture card. It will start by itself."
 
@@ -40,12 +40,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         buildWindow()
         buildMenus()
 
-        defaults.register(defaults: [Key.gen: true, Key.upscale: true, Key.sharpen: true, Key.turbo: true, Key.even: true, Key.display: true, Key.detail: false])
+        defaults.register(defaults: [Key.gen: true, Key.upscale: true, Key.sharpen: true, Key.fps120: false, Key.turbo: true, Key.even: true, Key.display: true, Key.detail: false])
         engine = Engine(layer: layer)
         engine.genOn = defaults.bool(forKey: Key.gen)
         engine.upscaleOn = defaults.bool(forKey: Key.upscale) && !options.has("--no-upscale")
         engine.turbo = defaults.bool(forKey: Key.turbo) && !options.has("--no-turbo")
         engine.sharpenOn = defaults.bool(forKey: Key.sharpen)
+        engine.generator.framesBetween = defaults.bool(forKey: Key.fps120) || options.has("--120fps") ? 3 : 1
         engine.generator.allowTiles = !options.has("--no-tiles")
         engine.evenPacing = defaults.bool(forKey: Key.even) && options.value("--pacing") != "immediate"
         hud.visible = defaults.bool(forKey: Key.display); hud.detailed = defaults.bool(forKey: Key.detail)
@@ -177,7 +178,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             card = c; activeDevice = device
             log("capture device: " + c.summary)
             log("modes offered: " + CardSource.formats(of: device).map { $0.description }.joined(separator: " | "))
-            log("processing at \(engine.width)x\(engine.height)\(engine.generator.tiled ? " in 4 tiles" : "")")
+            log("processing at \(engine.width)x\(engine.height)\(engine.generator.tiled ? " in 4 tiles" : ""), \(engine.generator.framesBetween + 1)x frame rate")
             if c.summary.contains("COMPRESSED") { log("warning: this device only offers compressed video at its best mode; expect extra delay") }
             window.contentAspectRatio = NSSize(width: engine.width, height: engine.height)
             showMessage(nil)
@@ -270,6 +271,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         case "g": toggleGen()
         case "u": toggleUpscale()
         case "k": toggleSharpen()
+        case "h": toggle120()
         case "a": toggleSound()
         case "s": toggleDisplay()
         case "f": window.toggleFullScreen(nil)
@@ -281,6 +283,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     @objc private func toggleGen() { engine.genOn.toggle(); defaults.set(engine.genOn, forKey: Key.gen); hud.say("Frame generation \(engine.genOn ? "on" : "off")") }
     @objc private func toggleUpscale() { engine.upscaleOn.toggle(); defaults.set(engine.upscaleOn, forKey: Key.upscale); hud.say("Upscaler \(engine.upscaleOn ? "on" : "off")") }
     @objc private func toggleSharpen() { engine.sharpenOn.toggle(); defaults.set(engine.sharpenOn, forKey: Key.sharpen); hud.say("Sharpening \(engine.sharpenOn ? "on" : "off")") }
+    /// 120 fps generates three frames per pair, which only fits in time at 720p here, so it restarts the source.
+    @objc private func toggle120() {
+        let on = engine.generator.framesBetween == 1
+        engine.generator.framesBetween = on ? 3 : 1; defaults.set(on, forKey: Key.fps120)
+        hud.say(on ? "120 fps (720p)" : "60 fps (1080p)")
+        if activeDevice != nil { restartDevice() }
+    }
     @objc private func toggleTurbo() { engine.turbo.toggle(); defaults.set(engine.turbo, forKey: Key.turbo); hud.say("Fast generation \(engine.turbo ? "on" : "off")") }
     @objc private func togglePacing() { engine.evenPacing.toggle(); defaults.set(engine.evenPacing, forKey: Key.even); hud.say("Even frame pacing \(engine.evenPacing ? "on" : "off")") }
     @objc private func toggleDisplay() {
@@ -347,6 +356,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         item(c, "Frame Generation", #selector(toggleGen), "g", target: self)
         item(c, "Upscaler", #selector(toggleUpscale), "u", target: self)
         item(c, "Sharpening", #selector(toggleSharpen), "k", target: self)
+        item(c, "120 fps (720p)", #selector(toggle120), "h", target: self)
         item(c, "Sound", #selector(toggleSound), "a", target: self)
         c.addItem(.separator())
         item(c, "Show Frame Rate", #selector(toggleDisplay), "s", target: self)
@@ -392,6 +402,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         case #selector(toggleGen): item.state = engine.genOn ? .on : .off
         case #selector(toggleUpscale): item.state = engine.upscaleOn ? .on : .off
         case #selector(toggleSharpen): item.state = engine.sharpenOn ? .on : .off
+        case #selector(toggle120): item.state = engine.generator.framesBetween == 3 ? .on : .off
         case #selector(toggleTurbo): item.state = engine.turbo ? .on : .off
         case #selector(togglePacing): item.state = engine.evenPacing ? .on : .off
         case #selector(toggleDisplay): item.state = hud.visible ? .on : .off

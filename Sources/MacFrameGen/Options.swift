@@ -16,6 +16,7 @@ struct Options {
       --selftest-stress       restart the pipeline twice a second during the self-test
       --no-upscale            start with the upscaler off
       --no-turbo              start with fast generation off (saves one CPU core, generation takes twice as long)
+      --120fps                generate three frames per pair (30 -> 120 fps), at 720p; the H key switches it
       --no-tiles              where 1080p is refused, generate at 720p instead of in four 1080p tiles
       --pacing immediate      start with even frame pacing off
       --log <path>            where to write the stats log (default ~/Library/Logs/MacFrameGen/macframegen.log)
