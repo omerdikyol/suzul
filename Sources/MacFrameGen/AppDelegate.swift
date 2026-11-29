@@ -45,6 +45,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         engine.genOn = defaults.bool(forKey: Key.gen)
         engine.upscaleOn = defaults.bool(forKey: Key.upscale) && !options.has("--no-upscale")
         engine.turbo = defaults.bool(forKey: Key.turbo) && !options.has("--no-turbo")
+        engine.generator.allowTiles = !options.has("--no-tiles")
         engine.evenPacing = defaults.bool(forKey: Key.even) && options.value("--pacing") != "immediate"
         hud.visible = defaults.bool(forKey: Key.display); hud.detailed = defaults.bool(forKey: Key.detail)
         if let p = options.value("--frames") {
@@ -167,7 +168,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             card = c; activeDevice = device
             log("capture device: " + c.summary)
             log("modes offered: " + CardSource.formats(of: device).map { $0.description }.joined(separator: " | "))
-            log("processing at \(engine.width)x\(engine.height)")
+            log("processing at \(engine.width)x\(engine.height)\(engine.generator.tiled ? " in 4 tiles" : "")")
             if c.summary.contains("COMPRESSED") { log("warning: this device only offers compressed video at its best mode; expect extra delay") }
             window.contentAspectRatio = NSSize(width: engine.width, height: engine.height)
             showMessage(nil)

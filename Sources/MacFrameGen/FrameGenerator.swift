@@ -8,41 +8,99 @@ import VideoToolbox
 final class FrameGenerator {
     /// The interpolator accepts at most 1920x1080.
     static let maxWidth = 1920, maxHeight = 1080
+    /// The most pixels one interpolation accepts on macOS 26.6 (measured on an M4): 1280x720 worth.
+    static let fallbackPixels = 1280 * 720
+    /// In tiled mode, how far each tile reaches past the seam it shares with its neighbour, in pixels.
+    /// That strip is generated but thrown away, because flow near a tile's edge has nothing beyond it to match.
+    static let tileMargin = 64
 
     private(set) var width = 0, height = 0
+    /// True when each frame is generated as four overlapping tiles (see `start`).
+    private(set) var tiled = false
+    /// Off (`--no-tiles`): skip tiling and shrink the frame instead. For comparing the two.
+    var allowTiles = true
     private var processor: VTFrameProcessor?
-    private var sourcePool: CVPixelBufferPool?, outputPool: CVPixelBufferPool?
+    private var sourcePool: CVPixelBufferPool?, outputPool: CVPixelBufferPool?   // full frame size
+    private var tileSrcPool: CVPixelBufferPool?, tileOutPool: CVPixelBufferPool?  // tile size, tiled mode only
+
+    /// A tile's top-left corner in the frame, and the part of the frame it writes (x0..<x1, y0..<y1).
+    private struct Tile { let x, y, x0, y0, x1, y1: Int }
+    private var tiles: [Tile] = []
+    private var tileW = 0, tileH = 0
 
     static var isSupported: Bool { VTLowLatencyFrameInterpolationConfiguration.isSupported }
 
-    /// Starts an interpolator for the given size. Returns false if no nearby size works.
+    /// Starts an interpolator for the given size. Returns false if nothing works.
     ///
     /// The interpolator silently fails at some sizes: it starts without error and then every frame fails with
     /// "Processor is not initialized". Measured at height 1080: widths 1896-1904 fail while 1888 and 1920 work.
-    /// So one real interpolation is run here, and the width is stepped down by 8 until it succeeds.
+    /// So one real interpolation is run for each size tried, and the width is stepped down by 8 until it succeeds.
+    ///
+    /// The size limit also depends on the OS: on macOS 27 (M5 Pro) 1920x1080 works, but on macOS 26.6 (M4) every
+    /// size above 1280x720 worth of pixels fails this way. Then the frame is cut into a 2x2 grid of overlapping
+    /// tiles, each small enough, which are generated together and pasted back up to the seams. Measured on the M4:
+    /// 2.1 ms a tile at 1024x604. Known limit: each tile sees only its own part of the picture, so something moving
+    /// further than `tileMargin` across a seam in one frame can tear there. If tiles fail too, the frame is shrunk to
+    /// fit and the upscaler makes up the rest. (macOS 27's `maximumPixelCount(forSpatialScaleFactor:)` could replace
+    /// this probing there.)
     func start(width w: Int, height h: Int) -> Bool {
         stop()
-        width = w; height = h
-        for _ in 0..<16 {
-            if let cfg = VTLowLatencyFrameInterpolationConfiguration(frameWidth: width, frameHeight: height, numberOfInterpolatedFrames: 1) {
+        if let (p, cfg, sw) = openSession(width: w, height: h, steps: 16) {
+            width = sw; height = h; processor = p
+            sourcePool = makePool(cfg.sourcePixelBufferAttributes, sw, h)
+            outputPool = makePool(cfg.destinationPixelBufferAttributes, sw, h)
+            if trialRun() { return true }
+            stop()
+        }
+        if allowTiles, startTiled(width: w, height: h) { return true }
+        let k = min(1.0, (Double(Self.fallbackPixels) / Double(w * h)).squareRoot())
+        guard k < 1 else { return false }
+        return start(width: Int(Double(w) * k + 1e-6) / 16 * 16, height: Int(Double(h) * k + 1e-6) / 2 * 2)
+    }
+
+    private func startTiled(width w: Int, height h: Int) -> Bool {
+        let midX = w / 4 * 2, midY = h / 4 * 2      // seams, kept even for the half-size colour plane
+        let tw = min(w, (midX + Self.tileMargin + 15) / 16 * 16), th = min(h, (midY + Self.tileMargin + 1) / 2 * 2)
+        guard tw < w || th < h, tw * th <= Self.fallbackPixels,
+              let (p, cfg, _) = openSession(width: tw, height: th, steps: 1) else { return false }
+        width = w; height = h; tileW = tw; tileH = th; processor = p; tiled = true
+        tileSrcPool = makePool(cfg.sourcePixelBufferAttributes, tw, th)
+        tileOutPool = makePool(cfg.destinationPixelBufferAttributes, tw, th)
+        sourcePool = makePool(cfg.sourcePixelBufferAttributes, w, h)
+        outputPool = makePool(cfg.destinationPixelBufferAttributes, w, h)
+        tiles = [(0, 0), (1, 0), (0, 1), (1, 1)].map { c, r in
+            Tile(x: c == 0 ? 0 : w - tw, y: r == 0 ? 0 : h - th,
+                 x0: c == 0 ? 0 : midX, y0: r == 0 ? 0 : midY, x1: c == 0 ? midX : w, y1: r == 0 ? midY : h)
+        }
+        if trialRun() { return true }
+        stop()
+        return false
+    }
+
+    /// Opens a session at `width` x `height` and proves it with one real interpolation, stepping the width
+    /// down by 8 up to `steps` times. Returns the session, its configuration and the width that worked.
+    private func openSession(width w: Int, height h: Int, steps: Int) -> (VTFrameProcessor, VTLowLatencyFrameInterpolationConfiguration, Int)? {
+        var w = w
+        for _ in 0..<steps {
+            if let cfg = VTLowLatencyFrameInterpolationConfiguration(frameWidth: w, frameHeight: h, numberOfInterpolatedFrames: 1) {
                 let p = VTFrameProcessor()
                 if (try? p.startSession(configuration: cfg)) != nil {
-                    processor = p
-                    sourcePool = makePool(cfg.sourcePixelBufferAttributes)
-                    outputPool = makePool(cfg.destinationPixelBufferAttributes)
-                    if trialRun() { return true }
+                    if let src = makePool(cfg.sourcePixelBufferAttributes, w, h), let dst = makePool(cfg.destinationPixelBufferAttributes, w, h),
+                       let a = newBuffer(src), let b = newBuffer(src), let o = newBuffer(dst), Self.run(p, a, 0, b, 1.0 / 30.0, [o]) {
+                        return (p, cfg, w)
+                    }
                     p.endSession()
-                    processor = nil
                 }
             }
-            width -= 8
+            w -= 8
         }
-        return false
+        return nil
     }
 
     func stop() {
         processor?.endSession()
-        processor = nil; sourcePool = nil; outputPool = nil
+        processor = nil; sourcePool = nil; outputPool = nil; tileSrcPool = nil; tileOutPool = nil
+        tiled = false; tiles = []
     }
 
     /// A new, uninitialised frame buffer in the layout the interpolator reads (4:2:0 bi-planar, video range).
@@ -52,32 +110,68 @@ final class FrameGenerator {
     /// source, so every frame that is kept gets its own copy.
     func copy(_ src: CVPixelBuffer) -> CVPixelBuffer? {
         guard let dst = newSourceBuffer() else { return nil }
-        CVPixelBufferLockBaseAddress(src, .readOnly); CVPixelBufferLockBaseAddress(dst, [])
-        for p in 0..<2 {
-            guard let s = CVPixelBufferGetBaseAddressOfPlane(src, p), let d = CVPixelBufferGetBaseAddressOfPlane(dst, p) else { continue }
-            let ss = CVPixelBufferGetBytesPerRowOfPlane(src, p), ds = CVPixelBufferGetBytesPerRowOfPlane(dst, p)
-            let h = min(CVPixelBufferGetHeightOfPlane(src, p), CVPixelBufferGetHeightOfPlane(dst, p)), n = min(ss, ds)
-            for y in 0..<h { memcpy(d + y * ds, s + y * ss, n) }
-        }
-        CVPixelBufferUnlockBaseAddress(src, .readOnly); CVPixelBufferUnlockBaseAddress(dst, [])
+        Self.copyRect(from: src, 0, 0, to: dst, 0, 0, width: min(CVPixelBufferGetWidth(src), width), height: min(CVPixelBufferGetHeight(src), height))
         return dst
     }
 
     /// Generates the frame halfway between `previous` and `current`. Blocks until it is done.
     /// Returns nil if the request could not be made at all; otherwise the time taken and the frame (nil on failure).
     func interpolate(previous: CVPixelBuffer, at tPrev: Double, current: CVPixelBuffer, at tCur: Double) -> (frame: CVPixelBuffer?, seconds: Double)? {
-        guard let processor, let pool = outputPool, let out = newBuffer(pool),
-              let pf = VTFrameProcessorFrame(buffer: previous, presentationTimeStamp: CMTime(seconds: tPrev, preferredTimescale: 90000)),
-              let cf = VTFrameProcessorFrame(buffer: current, presentationTimeStamp: CMTime(seconds: tCur, preferredTimescale: 90000)),
-              let of = VTFrameProcessorFrame(buffer: out, presentationTimeStamp: CMTime(seconds: tPrev + (tCur - tPrev) * 0.5, preferredTimescale: 90000)),
-              let params = VTLowLatencyFrameInterpolationParameters(sourceFrame: cf, previousFrame: pf, interpolationPhase: [0.5], destinationFrames: [of])
+        guard let processor, let pool = outputPool, let out = newBuffer(pool) else { return nil }
+        let t0 = hostNow()
+        guard tiled else {
+            let ok = Self.run(processor, previous, tPrev, current, tCur, [out])
+            return (ok ? out : nil, hostNow() - t0)
+        }
+        guard let sp = tileSrcPool, let op = tileOutPool else { return nil }
+        var parts: [(Tile, CVPixelBuffer, CVPixelBuffer, CVPixelBuffer)] = []
+        for t in tiles {
+            guard let a = newBuffer(sp), let b = newBuffer(sp), let o = newBuffer(op) else { return nil }
+            Self.copyRect(from: previous, t.x, t.y, to: a, 0, 0, width: tileW, height: tileH)
+            Self.copyRect(from: current, t.x, t.y, to: b, 0, 0, width: tileW, height: tileH)
+            parts.append((t, a, b, o))
+        }
+        // One after another: submitting all four before waiting measured the same, 13 ms for the whole frame.
+        var failed = false
+        for (_, a, b, o) in parts where !failed { failed = !Self.run(processor, a, tPrev, b, tCur, [o]) }
+        if failed { return (nil, hostNow() - t0) }
+        for (t, _, _, o) in parts {
+            Self.copyRect(from: o, t.x0 - t.x, t.y0 - t.y, to: out, t.x0, t.y0, width: t.x1 - t.x0, height: t.y1 - t.y0)
+        }
+        return (out, hostNow() - t0)
+    }
+
+    private static func params(_ prev: CVPixelBuffer, _ tPrev: Double, _ cur: CVPixelBuffer, _ tCur: Double, _ out: [CVPixelBuffer]) -> VTLowLatencyFrameInterpolationParameters? {
+        guard let pf = VTFrameProcessorFrame(buffer: prev, presentationTimeStamp: CMTime(seconds: tPrev, preferredTimescale: 90000)),
+              let cf = VTFrameProcessorFrame(buffer: cur, presentationTimeStamp: CMTime(seconds: tCur, preferredTimescale: 90000)),
+              let of = VTFrameProcessorFrame(buffer: out[0], presentationTimeStamp: CMTime(seconds: tPrev + (tCur - tPrev) * 0.5, preferredTimescale: 90000))
         else { return nil }
+        return VTLowLatencyFrameInterpolationParameters(sourceFrame: cf, previousFrame: pf, interpolationPhase: [0.5], destinationFrames: [of])
+    }
+
+    /// One interpolation into `out[0]`, waited for. True on success.
+    private static func run(_ p: VTFrameProcessor, _ prev: CVPixelBuffer, _ tPrev: Double, _ cur: CVPixelBuffer, _ tCur: Double, _ out: [CVPixelBuffer]) -> Bool {
+        guard let params = params(prev, tPrev, cur, tCur, out) else { return false }
         let sem = DispatchSemaphore(value: 0)
         var err: Error?
-        let t0 = hostNow()
-        processor.process(parameters: params, completionHandler: { _, e in err = e; sem.signal() })
+        p.process(parameters: params, completionHandler: { _, e in err = e; sem.signal() })
         sem.wait()
-        return (err == nil ? out : nil, hostNow() - t0)
+        return err == nil
+    }
+
+    /// Copies a `width` x `height` rectangle between two 4:2:0 bi-planar buffers. Positions and sizes must be even.
+    /// The colour plane is half height, with two bytes per pair of pixels, so its byte offsets match the brightness plane's.
+    private static func copyRect(from src: CVPixelBuffer, _ sx: Int, _ sy: Int, to dst: CVPixelBuffer, _ dx: Int, _ dy: Int, width w: Int, height h: Int) {
+        CVPixelBufferLockBaseAddress(src, .readOnly); CVPixelBufferLockBaseAddress(dst, [])
+        defer { CVPixelBufferUnlockBaseAddress(src, .readOnly); CVPixelBufferUnlockBaseAddress(dst, []) }
+        for p in 0..<2 {
+            guard let s = CVPixelBufferGetBaseAddressOfPlane(src, p), let d = CVPixelBufferGetBaseAddressOfPlane(dst, p) else { continue }
+            let ss = CVPixelBufferGetBytesPerRowOfPlane(src, p), ds = CVPixelBufferGetBytesPerRowOfPlane(dst, p)
+            let rows = min(h >> p, CVPixelBufferGetHeightOfPlane(src, p) - (sy >> p), CVPixelBufferGetHeightOfPlane(dst, p) - (dy >> p))
+            let n = min(w, ss - sx, ds - dx)
+            guard rows > 0, n > 0 else { continue }
+            for y in 0..<rows { memcpy(d + (dy >> p + y) * ds + dx, s + (sy >> p + y) * ss + sx, n) }
+        }
     }
 
     private func trialRun() -> Bool {
@@ -85,9 +179,9 @@ final class FrameGenerator {
         return interpolate(previous: a, at: 0, current: b, at: 1.0 / 30.0)?.frame != nil
     }
 
-    private func makePool(_ attrs: [String: Any]) -> CVPixelBufferPool? {
+    private func makePool(_ attrs: [String: Any], _ w: Int, _ h: Int) -> CVPixelBufferPool? {
         var a = attrs
-        a[kCVPixelBufferWidthKey as String] = width; a[kCVPixelBufferHeightKey as String] = height
+        a[kCVPixelBufferWidthKey as String] = w; a[kCVPixelBufferHeightKey as String] = h
         a[kCVPixelBufferPixelFormatTypeKey as String] = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         if a[kCVPixelBufferIOSurfacePropertiesKey as String] == nil { a[kCVPixelBufferIOSurfacePropertiesKey as String] = [String: Any]() }
         var p: CVPixelBufferPool?

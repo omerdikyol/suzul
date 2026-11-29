@@ -31,7 +31,29 @@ struct RepeatDetector {
             if hi / lo > best { best = hi / lo; at = (lo * hi).squareRoot() }
         }
         // 1.7: in slow scenes the two groups were measured only about 3x apart (0.09 against 0.30).
-        threshold = best >= 1.7 ? min(at, 3) : 0
+        threshold = best >= 1.7 ? min(at, 3) : (Self.cadenceThreshold(Array(recent.suffix(30))) ?? 0)
+    }
+
+    /// Fallback for when the scores have no clear gap: look for the low-high-low-high rhythm of a 30 fps game in
+    /// a 60 Hz stream. Measured on a PS5 through the same card: repeats are not exact copies and score 0.15 in a
+    /// slow scene against 0.27 for real frames (Xbox repeats scored 0.00), too close for the gap test above, so
+    /// every frame was taken as new and nothing was generated. A true 60 fps source or a still picture has no
+    /// rhythm and returns nil. One dropped frame flips the rhythm for a window; it returns nil until it settles.
+    /// Only the last 30 scores are passed in: with all 90, a motion burst kept it from locking on for 1.5 s.
+    static func cadenceThreshold(_ r: [Double]) -> Double? {
+        guard r.count >= 30 else { return nil }
+        func median(_ p: Int) -> Double { let v = stride(from: p, to: r.count, by: 2).map { r[$0] }.sorted(); return v[v.count / 2] }
+        let m0 = median(0), m1 = median(1)
+        let lowPhase = m0 < m1 ? 0 : 1, lo = min(m0, m1), hi = max(m0, m1)
+        guard hi >= lo * 1.4 + 0.02 else { return nil }
+        // Every neighbouring pair must agree: the low-phase frame is below the other one in at least 90% of them.
+        var agree = 0
+        for i in 1..<r.count {
+            let (l, h) = i % 2 == lowPhase ? (r[i], r[i - 1]) : (r[i - 1], r[i])
+            if l < h { agree += 1 }
+        }
+        guard Double(agree) >= Double(r.count - 1) * 0.9 else { return nil }
+        return min((lo * hi).squareRoot(), 3)
     }
 
     /// Mean absolute brightness difference on a sparse grid. Small values mean "same frame again".
