@@ -14,7 +14,8 @@ GTA 6 runs at 30 fps on console. On Windows there is a growing pile of tools tha
 smooth it out. If you own a MacBook Pro you have had nothing, even though the Mac already ships with everything
 needed: Apple's own low-latency frame interpolator and the MetalFX upscaler.
 
-MacFrameGen is frame generation for the Mac, 30 fps to 60 fps, for a console plugged into a capture card.
+MacFrameGen is frame generation for the Mac, 30 fps to 60 fps (or 120 fps at 720p), for a console plugged into a
+capture card.
 It puts those two pieces together. Plug your console into a USB capture card, plug the card into your Mac, and the
 app shows the game with a generated frame between every pair of real ones: 30 fps in, 60 fps on screen.
 
@@ -49,22 +50,24 @@ button-to-screen delay has not been measured yet.
 ## What you need
 
 - A Mac with Apple silicon running **macOS 26 or later**. Apple's frame interpolator does not exist before that.
+  On macOS 26.6 the interpolator takes at most 1280x720 at a time, so the app generates 1080p in four tiles
+  (see [A second setup](#a-second-setup-m4-macos-266-ps5)).
 - A **USB capture card** that offers **1080p at 60 fps, uncompressed**. Many cheap USB 3 cards do. Cards that
   only offer 60 fps as compressed video (MJPEG) will work but add delay.
 - An HDMI cable from the console to the card.
 - Xcode's command-line tools, to build the app: `xcode-select --install`.
 
-This was built for one setup and has only been run on that setup. See [What has been tested](#what-has-been-tested).
+This was built for one setup and has since been run on a second. See [What has been tested](#what-has-been-tested).
 
 ## Set up
 
 1. **Console:** set video output to 1080p at 60 Hz. On a PlayStation, also turn off HDCP in the HDMI settings,
-   or the card will show a black picture. (PlayStation is untested here.)
+   or the card will show a black picture.
 2. **Cables:** console HDMI out → capture card HDMI in → card's USB plug into the Mac. Use a USB 3 port or hub.
 3. **Build and install:**
 
    ```bash
-   git clone https://github.com/KyleCurtisBiz/MacFrameGen && cd MacFrameGen
+   git clone https://github.com/omerdikyol/MacFrameGen && cd MacFrameGen
    scripts/build-app.sh --install
    ```
 
@@ -73,7 +76,11 @@ This was built for one setup and has only been run on that setup. See [What has 
 5. Press **F** for full screen.
 
 To play on an external monitor, connect the monitor to the Mac and move the window there. The capture card does
-not need an HDMI pass-through port.
+not need an HDMI pass-through port. Set a high-refresh monitor to **120 Hz** (System Settings > Displays): at 144 Hz,
+60 fps and 120 fps cannot be shown evenly and motion judders however evenly the app hands frames over.
+
+The window opens at the picture's real pixel size where the screen has room, which is the sharpest view. Full
+screen stretches the picture to fit; the upscaler and sharpening make up most of the difference.
 
 If macOS asks for the permissions again after every rebuild, see the signing note at the top of
 [scripts/build-app.sh](scripts/build-app.sh).
@@ -86,6 +93,8 @@ Plain keys while the window is in front. The same items are in the **Controls** 
 |---|---|
 | **G** | Frame generation on or off. The quickest way to see the difference. |
 | **U** | Upscaler on or off. It only does anything when the window is bigger than the picture. |
+| **K** | Sharpening on or off. Works together with the upscaler, so also only when the window is bigger than the picture. |
+| **H** | 120 fps mode on or off: three generated frames per pair instead of one, at 720p. Restarts the picture. |
 | **A** | Sound on or off. |
 | **S** | Show or hide the frame rate. |
 | **F** | Full screen. |
@@ -94,8 +103,8 @@ Pick a different capture device in the **Source** menu. Settings are remembered.
 
 ### The corner display
 
-A small counter in the top-left reads `30 → 60 fps`: the frames the console is sending each second, then the
-frames reaching the display. With frame generation off it is a single number. Press **S** to hide it.
+A small counter in the top-left reads `30 → 60 fps` (or `30 → 120 fps`): the frames the console is sending each
+second, then the frames reaching the display. With frame generation off it is a single number. Press **S** to hide it.
 
 ### Advanced menu
 
@@ -124,26 +133,29 @@ Nothing here is needed to play. It is for diagnosing problems and for experiment
 
 1. **Capture.** The card delivers 60 frames a second. A 30 fps game means every frame arrives twice.
 2. **Drop the repeats.** Each frame is compared with the last real one; look-alikes are skipped. The cut-off is
-   learned from the footage as it plays.
-3. **Generate.** Apple's `VTLowLatencyFrameInterpolation` makes the frame halfway between the last two real ones.
-4. **Upscale.** MetalFX scales both frames to the window's real pixel size.
-5. **Pace.** The generated frame and then the real frame are handed to the display half a frame interval apart,
+   learned from the footage as it plays. When real frames and repeats score too close to separate (a PS5 in a slow
+   scene), the app looks for the low-high-low-high rhythm of a 30 fps game instead.
+3. **Generate.** Apple's `VTLowLatencyFrameInterpolation` makes the frame halfway between the last two real ones
+   (or the frames at 1/4, 1/2 and 3/4 in 120 fps mode). Where the interpolator refuses 1080p, the frame is cut into
+   four overlapping tiles that are generated one after another and pasted back together.
+4. **Upscale.** Brightness is lightly sharpened, then MetalFX scales the frames to the window's real pixel size.
+5. **Pace.** The generated frame (or three) and then the real frame are handed to the display evenly spaced,
    on a fixed delay after capture, so motion is even no matter how long generation took.
 
 More detail, including the non-obvious parts, is in [docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md).
 
 ## What has been tested
 
-This is one person's project, built for one setup. It is not trying to support every combination; anything not
-listed as tested may work, and nobody has tried.
+This is a hobby project, built for one setup and since run on a second. It is not trying to support every
+combination; anything not listed as tested may work, and nobody has tried.
 
 | | Tested | Not tested |
 |---|---|---|
-| **Mac** | MacBook Pro with M5 Pro, macOS 27 | Any other Mac. Slower chips may not generate a frame in time. Intel Macs and macOS 25 or earlier cannot run it. |
-| **Console and game** | Xbox Series S, GTA 6 at 30 fps | PlayStation, Switch, other consoles. Games at 60 fps or 40 fps. |
+| **Mac** | MacBook Pro with M5 Pro, macOS 27; M4 Mac, macOS 26.6 | Any other Mac. Slower chips may not generate a frame in time. Intel Macs and macOS 25 or earlier cannot run it. |
+| **Console and game** | Xbox Series S and PS5, GTA 6 at 30 fps | Switch, other consoles. Games at 60 fps or 40 fps. |
 | **Capture card** | One $25 USB 3 card (USB ID 345f:2131), 1080p 60 Hz uncompressed, with sound | Every other card: compressed-only, 30 fps, 4K, or with sound the app cannot find. |
 | **Picture** | 1080p, standard dynamic range | HDR output from the console (expect washed-out colour). 4K output. |
-| **Display** | The MacBook's own 120 Hz screen, and one external 1080p monitor | Ultrawide screens, several monitors at once. |
+| **Display** | The MacBook's own 120 Hz screen, one external 1080p monitor, one 2560x1440 monitor | Ultrawide screens, several monitors at once. |
 
 Some of the untested cases have been run through the app's built-in simulated source (`--selftest`, a moving
 test pattern, no console or card involved). That checks the app copes; it says nothing about how a real game looks.
@@ -167,14 +179,44 @@ test pattern, no console or card involved). That checks the app copes; it says n
   seconds; the fix is in the console's settings (HDCP off on a PlayStation).
 - **Text and the minimap can smear** for a frame during fast motion. The interpolator treats the HUD like any
   other part of the picture.
+- **The game's own hitches still show.** On the PS5, GTA 6 holds about 1.5 frames a second for 50 ms instead of
+  33 ms. The app spreads those evenly, as two 25 ms steps, so the counter dips to 58-59. Filling them properly would
+  need frames at 1/3 and 2/3, which the interpolator makes about four times slower than the halfway frame (8 ms
+  against 2.2 ms per tile, measured on the M4): far too slow at 1080p.
+- **Tiled 1080p can tear at the seams** in theory: each tile sees only its part of the picture, so something moving
+  more than 64 px across the centre lines in one frame could tear there. Not noticed in play so far.
+  `scripts/check-tiles.sh` measures it on a recording from the card.
 
 ## Limits
 
 - **Added input delay,** about 30 ms. See above.
-- **1080p in.** Apple's interpolator refuses anything larger than 1920x1080. The upscaler takes it from there.
-- **2x only.** Generating three frames per pair for 120 fps took 37 ms at 1080p, longer than a frame.
+- **1080p in.** Apple's interpolator refuses anything larger than 1920x1080 (1280x720 on macOS 26.6, where the app
+  tiles). The upscaler takes it from there.
+- **120 fps only at 720p.** Generating three frames per pair took 37 ms at 1080p on the M5 Pro and 38.6 ms over
+  1080p tiles on the M4, longer than a frame. At 720p it takes 9.9 ms.
 - **It is interpolation.** Fast, erratic motion and on-screen text (the HUD, the minimap) can smear briefly.
 - **Apple silicon and macOS 26+ only.**
+
+## A second setup: M4, macOS 26.6, PS5
+
+Run since on a different setup: an M4 Mac on macOS 26.6.2, a PS5 running GTA 6, the same model of capture card
+(345f:2131), and a 2560x1440 monitor. Three things were different from the first setup:
+
+- **The interpolator refuses anything above 1280x720 worth of pixels** (921,600). It starts without complaint and
+  then fails every frame. The app now generates 1080p as four overlapping 1024x604 tiles.
+- **PS5 repeat frames are not exact copies.** Xbox repeats scored 0.00 against the previous frame; PS5 repeats score
+  0.1 to 0.6, which in a slow scene is almost as much as a real new frame (0.27). That is what the rhythm check in
+  step 2 of [How it works](#how-it-works) is for.
+- **A 1x monitor.** The old fixed 1280x720 window showed the 1080p picture shrunk to 720p there.
+
+| Self-test, M4, macOS 26.6.2 | 60 fps (1080p, 4 tiles) | 120 fps (720p) |
+|---|---|---|
+| Frames shown | 60 a second, spacing +/-0.1 ms | 120 a second, spacing +/-0.5 ms |
+| Time to generate per real frame | 12-13 ms | 9-10 ms |
+| Delay added (capture to display, self-test) | 41 ms | 51 ms |
+
+In play on the PS5, the 60 fps mode showed 58.5 frames a second over 136 s, with frames reaching the display within
+0.1 ms of their planned time (95th percentile). The missing frames are the game's own hitches (see Known rough edges).
 
 ## Things that were tried and dropped
 
@@ -187,6 +229,8 @@ Written up in [docs/FINDINGS.md](docs/FINDINGS.md), with numbers:
 - **Apple's machine-learning upscaler.** Cleaner picture, 0.3 seconds a frame.
 - **4x generation, the card's other pixel format, and several ways of speeding up the interpolator** that did
   nothing.
+- **On the M4: three tall strips instead of four tiles, and submitting all tiles before waiting.** Neither was
+  faster (10-13 ms either way).
 
 ## Help wanted
 
