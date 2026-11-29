@@ -16,17 +16,32 @@ final class Upscaler {
     private var mids: [MTLTexture] = []
     private var outPool: CVPixelBufferPool?
     private var key = ""
+    /// Sharpening strength before scaling, 0 (off) to 1. See the shader.
+    var sharpen: Float = 0
     private static let shader = """
     #include <metal_stdlib>
     using namespace metal;
     // BT.709, video range (16-235 / 16-240).
+    // With sharp > 0, brightness is sharpened first, the way AMD's CAS does it: a negative-lobe blend with the four
+    // neighbours, weaker where local contrast is already high, so edges get crisper without bright or dark halos.
     kernel void nv12ToRGB(texture2d<float, access::read> yT [[texture(0)]],
                           texture2d<float, access::sample> cT [[texture(1)]],
                           texture2d<float, access::write> o [[texture(2)]],
+                          constant float &sharp [[buffer(0)]],
                           uint2 gid [[thread_position_in_grid]]) {
         if (gid.x >= o.get_width() || gid.y >= o.get_height()) return;
         constexpr sampler s(filter::linear, address::clamp_to_edge);
-        float y = (yT.read(gid).r - 16.0 / 255.0) * (255.0 / 219.0);
+        float y = yT.read(gid).r;
+        if (sharp > 0.0) {
+            uint2 m = uint2(o.get_width() - 1, o.get_height() - 1);
+            float n = yT.read(uint2(gid.x, gid.y > 0 ? gid.y - 1 : 0)).r, so = yT.read(uint2(gid.x, min(gid.y + 1, m.y))).r;
+            float w = yT.read(uint2(gid.x > 0 ? gid.x - 1 : 0, gid.y)).r, e = yT.read(uint2(min(gid.x + 1, m.x), gid.y)).r;
+            float mn = min(y, min(min(n, so), min(w, e))), mx = max(y, max(max(n, so), max(w, e)));
+            float amp = sqrt(saturate(min(mn, 1.0 - mx) / max(mx, 1e-4)));
+            float k = -amp / mix(8.0, 5.0, sharp);
+            y = saturate((y + k * (n + so + w + e)) / (1.0 + 4.0 * k));
+        }
+        y = (y - 16.0 / 255.0) * (255.0 / 219.0);
         float2 uv = (float2(gid) + 0.5) / float2(o.get_width(), o.get_height());
         float2 c = (cT.sample(s, uv).rg - 128.0 / 255.0) * (255.0 / 224.0);
         float3 rgb = float3(y + 1.5748 * c.y, y - 0.1873 * c.x - 0.4681 * c.y, y + 1.8556 * c.x);
@@ -86,6 +101,7 @@ final class Upscaler {
             keep += [k1, k2, k3]
             enc.setComputePipelineState(convert)
             enc.setTexture(yT, index: 0); enc.setTexture(cT, index: 1); enc.setTexture(mids[i], index: 2)
+            var sh = sharpen; enc.setBytes(&sh, length: MemoryLayout<Float>.size, index: 0)
             let tw = convert.threadExecutionWidth, th = max(1, convert.maxTotalThreadsPerThreadgroup / tw)
             enc.dispatchThreadgroups(MTLSize(width: (w + tw - 1) / tw, height: (h + th - 1) / th, depth: 1), threadsPerThreadgroup: MTLSize(width: tw, height: th, depth: 1))
             enc.endEncoding()

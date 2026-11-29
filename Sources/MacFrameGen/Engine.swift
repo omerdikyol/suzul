@@ -18,6 +18,9 @@ final class Engine {
     // Switches, safe to flip while running.
     var genOn = true
     var upscaleOn = true
+    /// Sharpen while upscaling. Measured need: on a 2560x1440 monitor, 1080p stretched to full screen looked soft
+    /// next to the same picture shown 1:1. Only acts when the upscaler does.
+    var sharpenOn = true
     /// "Even" pacing shows every real frame a fixed delay after it was captured and puts the generated frame
     /// exactly halfway before it, so spacing follows the source and not how long generation took. With it off,
     /// the generated frame is shown the moment it is ready: slightly less delay, uneven spacing.
@@ -166,6 +169,7 @@ final class Engine {
         if upscaleOn, let up = upscaler, ow > width, oh > height {
             let t0 = hostNow()
             let frames = (mid.map { [$0] } ?? []) + [cur]
+            up.sharpen = sharpenOn ? 0.5 : 0
             let done = up.run(frames, outW: ow, outH: oh)
             var failed = 0
             if mid != nil { if let u = done[0] { mid = u } else { failed += 1 } }

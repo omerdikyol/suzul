@@ -27,7 +27,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private let defaults = UserDefaults.standard
 
     private enum Key {
-        static let gen = "frameGeneration", upscale = "upscaler", turbo = "turbo", even = "evenPacing", display = "showDisplay", detail = "detailedStats", device = "deviceID"
+        static let gen = "frameGeneration", upscale = "upscaler", sharpen = "sharpen", turbo = "turbo", even = "evenPacing", display = "showDisplay", detail = "detailedStats", device = "deviceID"
     }
     private static let noCard = "No capture card found.\n\nPlug in a USB HDMI capture card. It will start by itself."
 
@@ -40,11 +40,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         buildWindow()
         buildMenus()
 
-        defaults.register(defaults: [Key.gen: true, Key.upscale: true, Key.turbo: true, Key.even: true, Key.display: true, Key.detail: false])
+        defaults.register(defaults: [Key.gen: true, Key.upscale: true, Key.sharpen: true, Key.turbo: true, Key.even: true, Key.display: true, Key.detail: false])
         engine = Engine(layer: layer)
         engine.genOn = defaults.bool(forKey: Key.gen)
         engine.upscaleOn = defaults.bool(forKey: Key.upscale) && !options.has("--no-upscale")
         engine.turbo = defaults.bool(forKey: Key.turbo) && !options.has("--no-turbo")
+        engine.sharpenOn = defaults.bool(forKey: Key.sharpen)
         engine.generator.allowTiles = !options.has("--no-tiles")
         engine.evenPacing = defaults.bool(forKey: Key.even) && options.value("--pacing") != "immediate"
         hud.visible = defaults.bool(forKey: Key.display); hud.detailed = defaults.bool(forKey: Key.detail)
@@ -93,14 +94,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     private func buildWindow() {
-        let w = NSWindow(contentRect: NSRect(x: 120, y: 120, width: 1280, height: 720),
+        // Open at a whole multiple of the picture's 1920x1080 real pixels where the screen has room. On a 1x monitor
+        // (a 2560x1440 one, measured) the old fixed 1280x720 window showed the 1080p picture shrunk to 720p, as soft
+        // as remote play. On a Retina MacBook 1920x1080 pixels is a small window, so it keeps 1280x720 points there
+        // (2560x1440 pixels, which the upscaler fills).
+        let scr = NSScreen.main, sc = scr?.backingScaleFactor ?? 2, room = scr?.visibleFrame.size ?? .zero
+        let k = floor(min(room.width / (1920 / sc), (room.height - 40) / (1080 / sc)))
+        let size = k >= 1 && 1920 / sc * k >= 1280 ? NSSize(width: 1920 / sc * k, height: 1080 / sc * k) : NSSize(width: 1280, height: 720)
+        let w = NSWindow(contentRect: NSRect(origin: .zero, size: size),
                          styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
         w.title = "MacFrameGen"
         w.collectionBehavior = [.fullScreenPrimary]
         w.backgroundColor = .black
         w.contentAspectRatio = NSSize(width: 16, height: 9)
         w.isReleasedWhenClosed = false
-        let v = NSView(frame: NSRect(x: 0, y: 0, width: 1280, height: 720))
+        w.center()
+        let v = NSView(frame: NSRect(origin: .zero, size: size))
         v.wantsLayer = true; v.layer?.backgroundColor = NSColor.black.cgColor
         // Keep the picture's shape: a 16:9 picture on a 16:10 screen gets thin black bars in full screen.
         layer.videoGravity = .resizeAspect; layer.frame = v.bounds
@@ -260,6 +269,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         switch key {
         case "g": toggleGen()
         case "u": toggleUpscale()
+        case "k": toggleSharpen()
         case "a": toggleSound()
         case "s": toggleDisplay()
         case "f": window.toggleFullScreen(nil)
@@ -270,6 +280,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     @objc private func toggleGen() { engine.genOn.toggle(); defaults.set(engine.genOn, forKey: Key.gen); hud.say("Frame generation \(engine.genOn ? "on" : "off")") }
     @objc private func toggleUpscale() { engine.upscaleOn.toggle(); defaults.set(engine.upscaleOn, forKey: Key.upscale); hud.say("Upscaler \(engine.upscaleOn ? "on" : "off")") }
+    @objc private func toggleSharpen() { engine.sharpenOn.toggle(); defaults.set(engine.sharpenOn, forKey: Key.sharpen); hud.say("Sharpening \(engine.sharpenOn ? "on" : "off")") }
     @objc private func toggleTurbo() { engine.turbo.toggle(); defaults.set(engine.turbo, forKey: Key.turbo); hud.say("Fast generation \(engine.turbo ? "on" : "off")") }
     @objc private func togglePacing() { engine.evenPacing.toggle(); defaults.set(engine.evenPacing, forKey: Key.even); hud.say("Even frame pacing \(engine.evenPacing ? "on" : "off")") }
     @objc private func toggleDisplay() {
@@ -335,6 +346,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let c = NSMenu(title: "Controls")
         item(c, "Frame Generation", #selector(toggleGen), "g", target: self)
         item(c, "Upscaler", #selector(toggleUpscale), "u", target: self)
+        item(c, "Sharpening", #selector(toggleSharpen), "k", target: self)
         item(c, "Sound", #selector(toggleSound), "a", target: self)
         c.addItem(.separator())
         item(c, "Show Frame Rate", #selector(toggleDisplay), "s", target: self)
@@ -379,6 +391,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         switch item.action {
         case #selector(toggleGen): item.state = engine.genOn ? .on : .off
         case #selector(toggleUpscale): item.state = engine.upscaleOn ? .on : .off
+        case #selector(toggleSharpen): item.state = engine.sharpenOn ? .on : .off
         case #selector(toggleTurbo): item.state = engine.turbo ? .on : .off
         case #selector(togglePacing): item.state = engine.evenPacing ? .on : .off
         case #selector(toggleDisplay): item.state = hud.visible ? .on : .off
