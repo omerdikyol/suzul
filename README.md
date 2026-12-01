@@ -32,19 +32,19 @@ hardware beyond a capture card, nothing to install besides the app.
 - A Mac with **Apple silicon** and **macOS 26** or later. Apple's frame interpolator does not exist before that.
 - A **USB capture card** that offers 1080p at 60 fps uncompressed. Many inexpensive USB 3 cards do.
 - An HDMI cable, and a console (PS5, Xbox Series, Switch...).
-- To build it: Xcode's command-line tools (`xcode-select --install`).
 
 ## Install
 
-There is no signed download yet; build it from source in a minute:
+**[Download Suzul 0.1.0](https://github.com/omerdikyol/suzul/releases/download/v0.1.0/Suzul-0.1.0.dmg)** (signed and
+notarized), open it and drag Suzul to Applications. The first time you open it, macOS asks for Camera access (that
+is how it sees a capture card) and Microphone access (the game's sound): allow both.
+
+Or build it from source; `scripts/build-app.sh` offers to install Xcode's Command Line Tools if they are missing:
 
 ```bash
 git clone https://github.com/omerdikyol/suzul && cd suzul
 scripts/build-app.sh --install
 ```
-
-This puts **Suzul** in your Applications folder. The first time you open it, macOS asks for Camera access (that is
-how it sees a capture card) and Microphone access (the game's sound): allow both.
 
 ## First run
 
