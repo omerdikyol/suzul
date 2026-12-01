@@ -11,9 +11,23 @@
 set -e
 cd "$(dirname "$0")/.."
 [ -f .local.env ] && source .local.env
+
+# Building needs Apple's Command Line Tools (or Xcode) with the macOS 26 SDK. Offer to install them if missing.
+if ! xcode-select -p >/dev/null 2>&1 || ! xcrun --find swift >/dev/null 2>&1; then
+  echo "Suzul is built with Apple's Command Line Tools (Swift and the macOS SDK), which are not installed."
+  read -q "?Install them now? [y/N] " 2>/dev/null && { echo; xcode-select --install
+    echo "Finish the installer that just opened, then run this script again."; exit 1; }
+  echo; echo "Install them with: xcode-select --install"; exit 1
+fi
+SDK=$(xcrun --sdk macosx --show-sdk-version 2>/dev/null || echo 0)
+if [ "${SDK%%.*}" -lt 26 ]; then
+  echo "Suzul needs the macOS 26 SDK; the installed tools have $SDK."
+  echo "Update them in System Settings › General › Software Update (Command Line Tools), or install the latest Xcode."
+  exit 1
+fi
 IDENTITY="${CODESIGN_IDENTITY:--}"
 BUNDLE_ID="${BUNDLE_ID:-io.github.omerdikyol.suzul}"
-VERSION="0.1.0"
+VERSION="$(cat VERSION)"
 
 swift build -c release
 APP=build/Suzul.app
@@ -38,7 +52,8 @@ cat > "$APP/Contents/Info.plist" <<PL
 <key>NSMicrophoneUsageDescription</key><string>Suzul plays the game sound coming from your HDMI capture card.</string>
 </dict></plist>
 PL
-codesign --force --sign "$IDENTITY" "$APP"
+if [ "$IDENTITY" = "-" ]; then codesign --force --sign - "$APP"
+else codesign --force --options runtime --timestamp --entitlements Resources/Suzul.entitlements --sign "$IDENTITY" "$APP"; fi
 echo "built $APP (signed: $([ "$IDENTITY" = "-" ] && echo ad-hoc || echo with your certificate))"
 
 if [ "$1" = "--install" ]; then

@@ -40,7 +40,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private let defaults = UserDefaults.standard
 
     private enum Key {
-        static let gen = "frameGeneration", upscale = "upscaler", sharpen = "sharpen", sharpenLevel = "sharpenLevel", contrast = "contrastLevel", colour = "colourLevel", hdr = "hdrLevel", fps120 = "fps120", volume = "volume", hud = "hudProtection", muted = "muted", turbo = "turbo", even = "evenPacing", display = "showDisplay", detail = "detailedStats", device = "deviceID", hudLow = "hudShowLow", hudCorner = "hudCorner", setupDone = "setupDone"
+        static let gen = "frameGeneration", upscale = "upscaler", sharpen = "sharpen", sharpenLevel = "sharpenLevel", contrast = "contrastLevel", colour = "colourLevel", hdr = "hdrLevel", fps120 = "fps120", volume = "volume", hud = "hudProtection", muted = "muted", turbo = "turbo", even = "evenPacing", display = "showDisplay", detail = "detailedStats", device = "deviceID", hudLow = "hudShowLow", hudCorner = "hudCorner", setupDone = "setupDone", onboarding = "showOnboarding"
         static let all = [gen, upscale, sharpen, sharpenLevel, contrast, colour, hdr, fps120, volume, hud, muted, turbo, even, display, detail, device, hudLow, hudCorner, setupDone]
     }
     private static let noCard = "No capture card found.\n\nPlug in a USB HDMI capture card. It will start by itself."
@@ -216,13 +216,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     // MARK: Capture device
 
+    private var guideShown = false     // the welcome guide opens by itself at most once per launch
     private func startPreferredDevice() {
-        // First launch: let the person choose (and read the setup steps) instead of guessing.
-        if options.value("--device") == nil, !defaults.bool(forKey: Key.setupDone), defaults.string(forKey: Key.device) == nil {
-            refreshDevices(); drawerModel.needsSetup = true
-            showMessage("Choose your capture device to start.")
-            return
+        // The welcome guide: at first launch (then nothing starts until a card is chosen), and at every launch
+        // after that until it is turned off (then the game starts behind it).
+        let firstRun = options.value("--device") == nil && !defaults.bool(forKey: Key.setupDone) && defaults.string(forKey: Key.device) == nil
+        if !guideShown, firstRun || (defaults.object(forKey: Key.onboarding) as? Bool ?? true) && options.value("--device") == nil {
+            guideShown = true; refreshDevices(); setSidebar(visible: true); drawerModel.needsSetup = true
         }
+        if firstRun { showMessage("Choose your capture device to start."); return }
         let all = CardSource.devices(includeBuiltIn: options.has("--include-built-in"))
         var pick: AVCaptureDevice?
         if let want = options.value("--device")?.lowercased() { pick = all.first { $0.localizedName.lowercased().contains(want) } }
@@ -365,8 +367,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     /// Tab: hide or show the settings sidebar (the window keeps its size; the game takes the room).
     @objc private func toggleDrawer() {
         guard !gameMode else { return }
-        setSidebar(visible: sidebar.isHidden)
+        sidebarWanted = sidebar.isHidden
+        setSidebar(visible: sidebarWanted)
     }
+    /// Whether the person wants the sidebar (Tab, the corner button); restored when game-only mode ends.
+    private var sidebarWanted = true
     private func setSidebar(visible: Bool) {
         sidebar.isHidden = !visible
         sidebarWidth.constant = visible ? Self.sidebarW : 0
@@ -384,12 +389,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     /// The maximize button and F: game only, full screen; again (or Esc) for the app layout.
     @objc private func toggleGameMode() {
         gameMode.toggle()
-        setSidebar(visible: !gameMode); setMaximizeLook()
+        setSidebar(visible: !gameMode && sidebarWanted); setMaximizeLook()
         if window.styleMask.contains(.fullScreen) != gameMode { window.toggleFullScreen(nil) }
     }
     /// Leaving full screen some other way (the green button, the menu) also ends game-only mode.
     @objc private func leftFullScreen(_ n: Notification) {
-        if gameMode { gameMode = false; setSidebar(visible: true); setMaximizeLook() }
+        if gameMode { gameMode = false; setSidebar(visible: sidebarWanted); setMaximizeLook() }
     }
     /// The maximize button shows while the mouse moves over the game and fades 2 s after it stops (not while the
     /// pointer is on the button). In game-only mode the pointer hides with it.
@@ -417,6 +422,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     /// Copies the current state into the drawer: settings from wherever they were last changed, live numbers.
     private func syncDrawer() {
         let m = drawerModel
+        m.showOnboarding = defaults.object(forKey: Key.onboarding) as? Bool ?? true
         if let s = lastStats {
             m.real = s.real; m.shown = s.shown; m.low1 = s.low1Fps; m.delayMs = s.delayMs; m.genMs = s.generateMs
         }
@@ -462,9 +468,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         case .corner(let n): hud.corner = n; defaults.set(n, forKey: Key.hudCorner)
         case .finishSetup(let id):
             defaults.set(true, forKey: Key.setupDone); drawerModel.needsSetup = false
-            if let d = CardSource.devices(includeBuiltIn: options.has("--include-built-in")).first(where: { $0.uniqueID == id }) {
+            if let d = CardSource.devices(includeBuiltIn: options.has("--include-built-in")).first(where: { $0.uniqueID == id }), d != activeDevice {
                 defaults.set(d.uniqueID, forKey: Key.device); start(d)
             }
+        case .showOnboarding(let b):
+            defaults.set(b, forKey: Key.onboarding)
         case .device(let id):
             if let d = CardSource.devices(includeBuiltIn: options.has("--include-built-in")).first(where: { $0.uniqueID == id }), d != activeDevice {
                 defaults.set(d.uniqueID, forKey: Key.device); start(d)

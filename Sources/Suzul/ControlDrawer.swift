@@ -17,7 +17,7 @@ final class DrawerModel: ObservableObject {
         case upscaler(Bool), sharpen(Int), contrast(Int), colour(Int), hdr(Int)
         case muted(Bool), volume(Double)
         case showCounter(Bool), showLow(Bool), showDetail(Bool), corner(Int)
-        case device(String), finishSetup(String)
+        case device(String), finishSetup(String), showOnboarding(Bool)
     }
 
     // Live numbers.
@@ -53,6 +53,8 @@ final class DrawerModel: ObservableObject {
     @Published var device = ""
     /// First launch (no device chosen yet): the setup sheet is shown.
     @Published var needsSetup = false
+    /// Whether the welcome guide opens at every launch.
+    @Published var showOnboarding = true
     @Published var showHelp = false
 
     var change: (Change) -> Void = { _ in }
@@ -116,7 +118,7 @@ struct ControlDrawer: View {
                         }
                         ForEach(m.devices) { d in deviceRow(d, selected: d.id == m.device) { m.change(.device(d.id)) } }
                         Button { m.needsSetup = true } label: {
-                            Text("Setup guide →").font(.system(size: 12)).foregroundStyle(Self.accent)
+                            Text("Welcome guide →").font(.system(size: 12)).foregroundStyle(Self.accent)
                         }
                         .buttonStyle(.plain)
                     }
@@ -357,76 +359,240 @@ struct CadenceStrip: View {
     }
 }
 
-// MARK: - First launch
+// MARK: - Onboarding
 
-/// Shown on first launch, and from "Setup guide…": how to set up the console, then pick the capture device.
+/// The welcome guide: what Suzul does, connecting the console, choosing the capture card, and how to play. Shown at
+/// launch until "Show this at launch" is turned off, and from "Welcome guide" under Source.
 struct SetupSheet: View {
     @ObservedObject var m: DrawerModel
+    @State private var page = 0
     @State private var pick = ""
+    private let pages = ["Welcome", "Connect", "Capture card", "Options", "Play"]
+    private typealias D = ControlDrawer
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Welcome to \(AppInfo.name)").font(.system(size: 22, weight: .bold, design: .rounded))
-                Text("Smooth 60 fps from a 30 fps console, through a USB capture card.").foregroundStyle(.secondary)
-            }
-            VStack(alignment: .leading, spacing: 8) {
-                step("1", "Console", "Set video output to 1080p at 60 Hz, with HDR off. On a PlayStation, also turn HDCP off (Settings › System › HDMI), or the picture stays black.")
-                step("2", "Cables", "Console HDMI out → capture card → the card's USB plug into a USB 3 port on the Mac.")
-                step("3", "Capture device", "Pick it below. Cards that send uncompressed 1080p at 60 fps work best.")
-            }
-            VStack(alignment: .leading, spacing: 6) {
-                if m.devices.isEmpty {
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
-                        Text("Waiting for a capture card… plug it in.").foregroundStyle(.secondary)
-                    }
-                    .padding(.vertical, 8)
-                }
-                ForEach(m.devices) { d in
-                    Button { pick = d.id } label: {
-                        HStack(spacing: 10) {
-                            Image(systemName: pick == d.id ? "largecircle.fill.circle" : "circle")
-                                .foregroundStyle(pick == d.id ? ControlDrawer.accent : .secondary)
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 6) {
-                                    Text(d.name).font(.system(size: 13, weight: .medium))
-                                    if d.isCard, d.id == m.devices.first(where: { $0.isCard })?.id {
-                                        Text("Recommended").font(.system(size: 10, weight: .semibold))
-                                            .padding(.horizontal, 6).padding(.vertical, 1)
-                                            .background(ControlDrawer.accent.opacity(0.2), in: Capsule()).foregroundStyle(ControlDrawer.accent)
-                                    }
-                                }
-                                Text(d.mode).font(.system(size: 11)).foregroundStyle(.secondary)
-                            }
-                            Spacer()
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 18) {
+                ForEach(pages.indices, id: \.self) { i in
+                    Button { withAnimation(.easeOut(duration: 0.18)) { page = i } } label: {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(pages[i]).font(.system(size: 11.5, weight: page == i ? .medium : .regular))
+                                .foregroundStyle(page == i ? D.cream : D.dim)
+                            Rectangle().fill(page >= i ? D.accent : D.line).frame(height: 2)
                         }
-                        .padding(10)
-                        .background(Color.primary.opacity(pick == d.id ? 0.08 : 0.03), in: RoundedRectangle(cornerRadius: 8))
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }
             }
-            HStack {
-                Text("You can change this later under Source.").font(.system(size: 11)).foregroundStyle(.secondary)
+            .padding(.bottom, 26)
+
+            Group {
+                switch page {
+                case 0: welcome
+                case 1: connect
+                case 2: card
+                case 3: options
+                default: play
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+
+            HStack(spacing: 12) {
+                Toggle("", isOn: Binding(get: { m.showOnboarding }, set: { m.change(.showOnboarding($0)) }))
+                    .labelsHidden().toggleStyle(TileSwitch())
+                Text("Show this at launch").font(.system(size: 12)).foregroundStyle(D.dim)
                 Spacer()
-                Button("Start") { m.change(.finishSetup(pick)) }
-                    .keyboardShortcut(.defaultAction).disabled(pick.isEmpty)
+                if page > 0 {
+                    Button { withAnimation(.easeOut(duration: 0.18)) { page -= 1 } } label: { quiet("Back") }.buttonStyle(.plain)
+                }
+                if page < pages.count - 1 {
+                    Button { withAnimation(.easeOut(duration: 0.18)) { page += 1 } } label: { solid("Next") }
+                        .buttonStyle(.plain).keyboardShortcut(.defaultAction)
+                } else {
+                    Button { m.change(.finishSetup(pick)) } label: { solid(pick.isEmpty ? "Choose a card first" : "Start playing") }
+                        .buttonStyle(.plain).keyboardShortcut(.defaultAction).disabled(pick.isEmpty)
+                }
             }
         }
-        .padding(24).frame(width: 480)
+        .padding(30)
+        .frame(width: 600, height: 540)
+        .background(D.ink)
+        .environment(\.colorScheme, .dark)
         .onAppear { pick = m.device.isEmpty ? (m.devices.first(where: { $0.isCard }) ?? m.devices.first)?.id ?? "" : m.device }
         .onChange(of: m.devices) { _, d in if pick.isEmpty { pick = (d.first(where: { $0.isCard }) ?? d.first)?.id ?? "" } }
+        .onExitCommand { m.needsSetup = false }
     }
 
-    private func step(_ n: String, _ title: String, _ text: String) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            Text(n).font(.system(size: 11, weight: .bold, design: .rounded)).frame(width: 20, height: 20)
-                .background(ControlDrawer.accent.opacity(0.2), in: Circle()).foregroundStyle(ControlDrawer.accent)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.system(size: 13, weight: .semibold))
-                Text(text).font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+    // MARK: Pages
+
+    private var welcome: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 14) {
+                Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 56, height: 56)
+                Text("Welcome to suzul").font(.system(size: 30, weight: .regular, design: .serif)).foregroundStyle(D.cream)
             }
+            para("Console games often run at 30 frames a second. Suzul shows your console on this Mac through a USB capture card, and makes a new frame between every two real ones, so what reaches your screen is 60.")
+            DemoStrip().frame(height: 34).padding(.vertical, 6)
+            para("This is how Suzul draws it, live, at the top of the sidebar: tall bars are real frames from the console, short hollow ones are generated. An even rhythm means smooth motion.")
+            Text("Süzül is Turkish for glide.").font(.system(size: 12, design: .serif)).italic().foregroundStyle(D.dim)
+        }
+    }
+
+    private var connect: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            heading("Set up the console")
+            step("1", "Video output", "1080p at 60 Hz, with HDR off. A capture card shows an HDR signal flat and grey; Suzul has its own HDR.")
+            step("2", "PlayStation only", "Turn HDCP off: Settings › System › HDMI. With it on, the picture stays black.")
+            step("3", "Cables", "Console HDMI out → capture card → the card's USB plug into a USB 3 port on this Mac. Hubs can limit the card to compressed video.")
+            step("4", "Screen", "On an external monitor, choose 120 Hz or Variable in System Settings › Displays. 60 fps cannot be shown evenly at 144 Hz.")
+        }
+    }
+
+    private var card: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            heading("Choose your capture card")
+            para("Suzul remembers it. Cards that send uncompressed 1080p at 60 fps work best.")
+            ScrollView {
+                VStack(alignment: .leading, spacing: 6) {
+                    if m.devices.isEmpty {
+                        HStack(spacing: 10) {
+                            ProgressView().controlSize(.small)
+                            Text("Waiting for a capture card… plug it in.").font(.system(size: 13)).foregroundStyle(D.dim)
+                        }
+                        .padding(.vertical, 10)
+                    }
+                    ForEach(m.devices) { d in
+                        let on = pick == d.id
+                        Button { pick = d.id } label: {
+                            HStack(alignment: .top, spacing: 12) {
+                                Image(systemName: on ? "smallcircle.filled.circle" : "circle").font(.system(size: 12, weight: .light))
+                                    .foregroundStyle(on ? D.accent : D.dim).padding(.top, 2)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 8) {
+                                        Text(d.name).font(.system(size: 13.5)).foregroundStyle(D.cream)
+                                        if d.isCard, d.id == m.devices.first(where: { $0.isCard })?.id {
+                                            Text("recommended").font(.system(size: 10.5)).foregroundStyle(D.accent)
+                                        }
+                                    }
+                                    Text(d.mode).font(.system(size: 11.5)).foregroundStyle(D.dim)
+                                }
+                                Spacer()
+                            }
+                            .padding(12)
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(on ? D.accent : D.line, lineWidth: 1))
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            Text("Changeable any time under Source in the sidebar.").font(.system(size: 11.5)).foregroundStyle(D.dim)
+        }
+    }
+
+    private var options: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            heading("Choose what's on")
+            para("A good start for most games. Everything can be changed later in the sidebar, or with the keys shown.")
+            VStack(alignment: .leading, spacing: 13) {
+                option("Frame generation", "30 fps games shown at 60. Adds about 30 ms of delay.", "G",
+                       Binding(get: { m.frameGen }, set: { m.change(.frameGen($0)) }))
+                option("120 fps", "Three generated frames per real one, at 720p. For 120 Hz screens.", "H",
+                       Binding(get: { m.fps120 }, set: { m.change(.fps120($0)) }))
+                option("HUD protection", "Keeps still HUD text and crosshairs sharp in generated frames.", "P",
+                       Binding(get: { m.hudProtection }, set: { m.change(.hudProtection($0)) }))
+                option("Sound", "Plays the game's sound, in step with the picture.", "A",
+                       Binding(get: { !m.muted }, set: { m.change(.muted(!$0)) }))
+                choice("Sharpening", ["off", "light", "medium", "strong"], Binding(get: { m.sharpen }, set: { m.change(.sharpen($0)) }))
+                choice("HDR", ["off", "on", "strong"], Binding(get: { m.hdr }, set: { m.change(.hdr($0)) }))
+            }
+            .padding(.top, 4)
+        }
+    }
+
+    private func option(_ title: String, _ text: String, _ key: String, _ value: Binding<Bool>) -> some View {
+        HStack(alignment: .center, spacing: 14) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 8) {
+                    Text(title).font(.system(size: 13.5)).foregroundStyle(D.cream)
+                    Text(key).font(.system(size: 10.5, design: .monospaced)).foregroundStyle(D.dim)
+                }
+                Text(text).font(.system(size: 11.5)).foregroundStyle(D.dim)
+            }
+            Spacer()
+            Toggle("", isOn: value).labelsHidden().toggleStyle(TileSwitch())
+        }
+    }
+
+    private func choice(_ title: String, _ options: [String], _ value: Binding<Int>) -> some View {
+        HStack(spacing: 14) {
+            Text(title).font(.system(size: 13.5)).foregroundStyle(D.cream).frame(width: 110, alignment: .leading)
+            UnderlineChoice(options: options, selection: value)
+        }
+    }
+
+    private var play: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            heading("Playing")
+            para("The game fills the window, the settings sit on the right. Move the mouse over the game for two buttons in its corner: hide the settings, and full screen.")
+            VStack(alignment: .leading, spacing: 7) {
+                ForEach([("Tab", "Show or hide the settings"), ("F", "Game only, full screen; Esc comes back"),
+                         ("G", "Frame generation on or off"), ("D", "HDR level"), ("− / =", "Volume")], id: \.0) { k in
+                    HStack(spacing: 12) {
+                        Text(k.0).font(.system(size: 11.5, design: .monospaced)).foregroundStyle(D.cream)
+                            .frame(minWidth: 44).padding(.vertical, 2)
+                            .overlay(RoundedRectangle(cornerRadius: 4).stroke(D.line, lineWidth: 1))
+                        Text(k.1).font(.system(size: 12.5)).foregroundStyle(D.dim)
+                    }
+                }
+            }
+            para("Every setting explains itself: hover over it, or click the small i. The help page explains how each part works.")
+            Button { m.needsSetup = false; m.showHelp = true } label: {
+                Text("Open help →").font(.system(size: 12.5)).foregroundStyle(D.accent)
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    // MARK: Pieces
+
+    private func heading(_ t: String) -> some View {
+        Text(t).font(.system(size: 26, weight: .regular, design: .serif)).foregroundStyle(D.cream)
+    }
+    private func para(_ t: String) -> some View {
+        Text(t).font(.system(size: 13.5)).foregroundStyle(D.cream.opacity(0.75)).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
+    }
+    private func step(_ n: String, _ title: String, _ text: String) -> some View {
+        HStack(alignment: .top, spacing: 14) {
+            Text(n).font(.system(size: 12, design: .monospaced)).foregroundStyle(D.accent).frame(width: 14).padding(.top, 1)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title).font(.system(size: 13.5, weight: .medium)).foregroundStyle(D.cream)
+                Text(text).font(.system(size: 12.5)).foregroundStyle(D.dim).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+    private func solid(_ t: String) -> some View {
+        Text(t).font(.system(size: 13, weight: .medium)).foregroundStyle(D.ink)
+            .padding(.horizontal, 16).padding(.vertical, 7).background(D.cream, in: RoundedRectangle(cornerRadius: 6))
+    }
+    private func quiet(_ t: String) -> some View {
+        Text(t).font(.system(size: 13)).foregroundStyle(D.cream)
+            .padding(.horizontal, 14).padding(.vertical, 7).overlay(RoundedRectangle(cornerRadius: 6).stroke(D.line, lineWidth: 1))
+    }
+}
+
+/// A made-up, perfectly even 30 → 60 cadence strip that scrolls, for the welcome page.
+private struct DemoStrip: View {
+    var body: some View {
+        TimelineView(.animation) { tl in
+            let now = tl.date.timeIntervalSinceReferenceDate
+            let first = (floor(now * 60) - 60)
+            let ticks = (0...60).map { k -> DrawerModel.Tick in
+                let f = first + Double(k)
+                return DrawerModel.Tick(at: f / 60, real: Int(f).isMultiple(of: 2))
+            }
+            CadenceStrip(ticks: ticks, now: now)
         }
     }
 }
