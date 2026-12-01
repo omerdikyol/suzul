@@ -1,5 +1,5 @@
 // Self-check and timing for StillGuard. Run:
-//   swiftc -O Sources/MacFrameGen/StillGuard.swift scripts/check-still/main.swift -o /tmp/check-still && /tmp/check-still
+//   swiftc -O Sources/Suzul/StillGuard.swift scripts/check-still/main.swift -o /tmp/check-still && /tmp/check-still
 import CoreVideo
 import Foundation
 

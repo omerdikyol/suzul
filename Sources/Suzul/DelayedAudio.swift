@@ -16,7 +16,7 @@ import CoreMedia
 /// Known limits: each correction can click once; the display's and the audio device's own latencies are left out
 /// (a few milliseconds each, partly cancelling).
 final class DelayedAudio: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
-    let queue = DispatchQueue(label: "macframegen.audio", qos: .userInteractive)
+    let queue = DispatchQueue(label: "suzul.audio", qos: .userInteractive)
     /// The format asked of the capture output, and played: 48 kHz stereo, 32-bit float, one buffer per channel.
     static let format = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2)!
     static var captureSettings: [String: Any] {
@@ -51,7 +51,7 @@ final class DelayedAudio: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate
             for c in 0..<Int(b.format.channelCount) { for i in 0..<Int(b.frameLength) { m = max(m, abs(ch[c][i])) } }
             self.lock.lock(); self.level = m; self.lock.unlock()
         }
-        do { try engine.start(); player.play() } catch { NSLog("MacFrameGen: audio engine did not start: \(error)") }
+        do { try engine.start(); player.play() } catch { NSLog("Suzul: audio engine did not start: \(error)") }
     }
 
     func stop() { queue.async { self.player.stop(); self.engine.stop() } }

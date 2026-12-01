@@ -1,5 +1,5 @@
 // Self-check for FramePace (1% low). Run:
-//   swiftc Sources/MacFrameGen/FramePace.swift scripts/check-pace/main.swift -o /tmp/check-pace && /tmp/check-pace
+//   swiftc Sources/Suzul/FramePace.swift scripts/check-pace/main.swift -o /tmp/check-pace && /tmp/check-pace
 func near(_ a: Double, _ b: Double) -> Bool { abs(a - b) < 0.5 }
 var p = FramePace()
 for i in 0..<99 { p.add(gap: 1 / 60, at: Double(i) / 60) }

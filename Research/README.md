@@ -1,3 +1,6 @@
+> These notes come from the original [MacFrameGen](https://github.com/KyleCurtisBiz/MacFrameGen) project that Suzul
+> grew out of. They describe its first setup (M5 Pro, macOS 27, Xbox) and are kept as they were.
+
 # Research tools
 
 Single-file experiments that produced the numbers in [docs/MEASUREMENTS.md](../docs/MEASUREMENTS.md) and

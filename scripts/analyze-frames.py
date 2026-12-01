@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Summarise the per-frame CSV that MacFrameGen writes with --frames <path>: how evenly frames were shown.
+"""Summarise the per-frame CSV that Suzul writes with --frames <path>: how evenly frames were shown.
 Usage: analyze-frames.py frames.csv
 Rows: S,kind,t_shown,t_due,t_captured   frame handed to the display (kind R = real, G = generated)
       O,,t_onscreen,0,0                 window seen changing on screen (only while Measure is running)

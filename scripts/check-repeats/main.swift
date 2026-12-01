@@ -1,5 +1,5 @@
 // Self-check for RepeatDetector: repeat thresholds and scene cuts. Run:
-//   swiftc Sources/MacFrameGen/RepeatDetector.swift scripts/check-repeats/main.swift -o /tmp/check-repeats && /tmp/check-repeats
+//   swiftc Sources/Suzul/RepeatDetector.swift scripts/check-repeats/main.swift -o /tmp/check-repeats && /tmp/check-repeats
 func run(_ scores: [Double]) -> Double { var d = RepeatDetector(); scores.forEach { d.learn($0) }; return d.threshold }
 func noisy(_ x: Double, _ i: Int) -> Double { x * (1 + 0.08 * Double((i * 7919) % 11 - 5) / 5) }
 let ps5Slow = (0..<90).map { noisy($0 % 2 == 0 ? 0.15 : 0.27, $0) }       // measured PS5, slow scene

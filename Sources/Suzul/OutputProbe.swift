@@ -7,7 +7,7 @@ import ScreenCaptureKit
 final class OutputProbe: NSObject, SCStreamOutput {
     weak var engine: Engine?
     private var stream: SCStream?
-    private let q = DispatchQueue(label: "macframegen.probe")
+    private let q = DispatchQueue(label: "suzul.probe")
     func start(window: SCWindow) async throws {
         let sc = SCStreamConfiguration()
         sc.width = 160; sc.height = 90

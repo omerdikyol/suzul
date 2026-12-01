@@ -1,5 +1,5 @@
 // Self-check for the HDR output (Upscaler.hdrBoost): flat grey frames in, HDR10 out, brightness read back in nits.
-//   swiftc -O Sources/MacFrameGen/Upscaler.swift scripts/check-hdr/main.swift -o /tmp/check-hdr && /tmp/check-hdr
+//   swiftc -O Sources/Suzul/Upscaler.swift scripts/check-hdr/main.swift -o /tmp/check-hdr && /tmp/check-hdr
 import CoreVideo
 import Foundation
 

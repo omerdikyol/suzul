@@ -3,7 +3,7 @@ import Foundation
 /// Command-line options. None are needed for normal use.
 struct Options {
     static let usage = """
-    MacFrameGen [options]
+    Suzul [options]
 
       --list-devices          print the capture devices and their video modes, then quit
       --device <text>         use the first capture device whose name contains <text>
@@ -19,7 +19,7 @@ struct Options {
       --120fps                generate three frames per pair (30 -> 120 fps), at 720p; the H key switches it
       --no-tiles              where 1080p is refused, generate at 720p instead of in four 1080p tiles
       --pacing immediate      start with even frame pacing off
-      --log <path>            where to write the stats log (default ~/Library/Logs/MacFrameGen/macframegen.log)
+      --log <path>            where to write the stats log (default ~/Library/Logs/Suzul/suzul.log)
       --frames <path>         also write per-frame timings as CSV (see scripts/analyze-frames.py)
       --help                  show this
     """

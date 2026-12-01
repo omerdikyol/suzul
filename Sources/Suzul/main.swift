@@ -1,4 +1,4 @@
-// MacFrameGen: shows a capture card's picture with a generated frame between every pair of real frames,
+// Suzul: shows a capture card's picture with a generated frame between every pair of real frames,
 // turning a 30 fps console game into 60 fps on a Mac. See README.md.
 import AppKit
 import AVFoundation

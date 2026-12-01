@@ -41,6 +41,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     private enum Key {
         static let gen = "frameGeneration", upscale = "upscaler", sharpen = "sharpen", sharpenLevel = "sharpenLevel", contrast = "contrastLevel", colour = "colourLevel", hdr = "hdrLevel", fps120 = "fps120", volume = "volume", hud = "hudProtection", muted = "muted", turbo = "turbo", even = "evenPacing", display = "showDisplay", detail = "detailedStats", device = "deviceID", hudLow = "hudShowLow", hudCorner = "hudCorner", setupDone = "setupDone"
+        static let all = [gen, upscale, sharpen, sharpenLevel, contrast, colour, hdr, fps120, volume, hud, muted, turbo, even, display, detail, device, hudLow, hudCorner, setupDone]
     }
     private static let noCard = "No capture card found.\n\nPlug in a USB HDMI capture card. It will start by itself."
 
@@ -53,6 +54,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         buildWindow()
         buildMenus()
 
+        // The app used to be called MacFrameGen (bundle ID local.macframegen): bring its settings over once.
+        if !defaults.bool(forKey: "importedOldSettings"), let old = UserDefaults(suiteName: "local.macframegen") {
+            for k in Key.all where defaults.object(forKey: k) == nil { if let v = old.object(forKey: k) { defaults.set(v, forKey: k) } }
+            defaults.set(true, forKey: "importedOldSettings")
+        }
         defaults.register(defaults: [Key.gen: true, Key.upscale: true, Key.sharpen: true, Key.sharpenLevel: 2, Key.contrast: 0, Key.colour: 0, Key.hdr: 0, Key.fps120: false, Key.volume: 1.0, Key.hud: true, Key.muted: false, Key.turbo: true, Key.even: true, Key.display: true, Key.detail: false, Key.hudLow: true, Key.hudCorner: 0])
         engine = Engine(layer: layer)
         engine.genOn = defaults.bool(forKey: Key.gen)
@@ -100,9 +106,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     private func openLog() {
         // One stats line per second. The file starts fresh on every launch.
-        let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/MacFrameGen")
+        let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Suzul")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let p = options.value("--log") ?? dir.appendingPathComponent("macframegen.log").path
+        let p = options.value("--log") ?? dir.appendingPathComponent("suzul.log").path
         FileManager.default.createFile(atPath: p, contents: nil)
         logHandle = FileHandle(forWritingAtPath: p)
     }
@@ -203,7 +209,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     private func fail(_ msg: String) {
         log("FATAL: " + msg)
-        let al = NSAlert(); al.messageText = "MacFrameGen"; al.informativeText = msg
+        let al = NSAlert(); al.messageText = AppInfo.name; al.informativeText = msg
         al.runModal()
         NSApp.terminate(nil)
     }
@@ -231,7 +237,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         Task {
             defer { starting = false }
             guard await AVCaptureDevice.requestAccess(for: .video) else {
-                fail("Camera permission is needed to read the capture card.\n\nOpen System Settings > Privacy & Security > Camera, switch on MacFrameGen, then start it again.")
+                fail("Camera permission is needed to read the capture card.\n\nOpen System Settings > Privacy & Security > Camera, switch on Suzul, then start it again.")
                 return
             }
             _ = await AVCaptureDevice.requestAccess(for: .audio)     // for the card's sound; video still works if refused
@@ -572,10 +578,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             m.addItem(i)
         }
         let appMenu = NSMenu()
-        item(appMenu, "About MacFrameGen", #selector(NSApplication.orderFrontStandardAboutPanel(_:)), "", bare: false)
+        item(appMenu, "About \(AppInfo.name)", #selector(NSApplication.orderFrontStandardAboutPanel(_:)), "", bare: false)
         appMenu.addItem(.separator())
-        item(appMenu, "Hide MacFrameGen", #selector(NSApplication.hide(_:)), "h", bare: false)
-        item(appMenu, "Quit MacFrameGen", #selector(NSApplication.terminate(_:)), "q", bare: false)
+        item(appMenu, "Hide \(AppInfo.name)", #selector(NSApplication.hide(_:)), "h", bare: false)
+        item(appMenu, "Quit \(AppInfo.name)", #selector(NSApplication.terminate(_:)), "q", bare: false)
         add(appMenu)
 
         let c = NSMenu(title: "Controls")

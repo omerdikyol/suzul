@@ -8,8 +8,8 @@ import ScreenCaptureKit
 /// frames to the display at evenly spaced times.
 final class Engine {
     let layer: AVSampleBufferDisplayLayer
-    let captureQueue = DispatchQueue(label: "macframegen.capture", qos: .userInteractive)
-    private let showQ = DispatchQueue(label: "macframegen.show", qos: .userInteractive)
+    let captureQueue = DispatchQueue(label: "suzul.capture", qos: .userInteractive)
+    private let showQ = DispatchQueue(label: "suzul.show", qos: .userInteractive)
 
     /// The size frames are processed at (at most 1920x1080).
     var width: Int { generator.width }
@@ -138,7 +138,7 @@ final class Engine {
                     else if !self.turbo || hostNow() - lastFrame > 1 { usleep(2000) }
                 }
             }
-            t.qualityOfService = .userInteractive; t.name = "macframegen.turbo"; worker = t; t.start()
+            t.qualityOfService = .userInteractive; t.name = "suzul.turbo"; worker = t; t.start()
         }
     }
 

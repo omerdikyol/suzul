@@ -2,12 +2,12 @@
 import PackageDescription
 
 let package = Package(
-    name: "MacFrameGen",
+    name: "Suzul",
     platforms: [.macOS("26.0")],
     targets: [
         .executableTarget(
-            name: "MacFrameGen",
-            path: "Sources/MacFrameGen",
+            name: "Suzul",
+            path: "Sources/Suzul",
             swiftSettings: [.swiftLanguageMode(.v5)]
         )
     ]
