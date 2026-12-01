@@ -81,6 +81,11 @@ final class HUD {
         }
         add("\(s.shown)", digits, HUD.primary)
         add(" fps", plain, HUD.secondary)
+        // The slowest 1% of the last 10 s, once there is enough to judge by.
+        if s.low1Fps > 0 {
+            add("   1% low ", plain, HUD.secondary)
+            add("\(Int(s.low1Fps.rounded()))", digits, HUD.secondary)
+        }
         text.attributedStringValue = out
         detail.stringValue = s.line
     }

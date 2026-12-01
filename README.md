@@ -106,7 +106,10 @@ Pick a different capture device in the **Source** menu. Settings are remembered.
 ### The corner display
 
 A small counter in the top-left reads `30 → 60 fps` (or `30 → 120 fps`): the frames the console is sending each
-second, then the frames reaching the display. With frame generation off it is a single number. Press **S** to hide it.
+second, then the frames reaching the display. With frame generation off it is a single number. After it, **1% low**
+is the frame rate of the slowest 1% of frames over the last 10 seconds, as overlay tools such as RTSS report it:
+an average of 60 can hide stutter, the 1% low shows it. It reads low for about 10 seconds after the picture starts,
+while start-up is still inside that window. Press **S** to hide the display.
 
 ### Advanced menu
 
@@ -120,10 +123,12 @@ Nothing here is needed to play. It is for diagnosing problems and for experiment
   `~/Library/Logs/MacFrameGen/macframegen.log`:
 
   ```
-  1920x1080  real 30  gen 30  shown 60 fps  spacing +/-0.0 ms  gaps>25ms 0  late 0  arrive 19 ms  gen 9 ms  upscale 4.1 ms  delay 49 ms  even  FG on  turbo
+  1920x1080  real 30  gen 30  shown 60 fps  1%low 59  spacing +/-0.0 ms  gaps>25ms 0  late 0  cuts 0  arrive 19 ms  gen 9 ms  upscale 4.1 ms  delay 49 ms  even  FG on  turbo
   ```
 
   - **real / gen / shown:** real frames accepted, frames generated, frames handed to the display, per second.
+  - **1%low:** the slowest 1% of hand-overs in the last 10 s, as a frame rate.
+  - **cuts:** pairs taken for a cut to another shot, where nothing was generated.
   - **spacing, gaps>25ms:** how evenly frames were handed over. Good is near 0 and 0.
   - **late:** generated frames that were not ready for their slot.
   - **arrive:** how long after its timestamp a frame reaches the Mac. This is the capture card, not the app.

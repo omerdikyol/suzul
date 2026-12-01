@@ -51,6 +51,7 @@ final class Engine {
     private var interpMs: [Double] = [], delayMs: [Double] = [], showGaps: [Double] = [], upMs: [Double] = [], arriveMs: [Double] = []
     private var lastShown = 0.0
     private var smoothDelay = 0.0
+    private var pace = FramePace()
     /// Smoothed time from a real frame's capture to its hand-over to the display, in seconds (0 until known).
     /// The sound is held back by this much so it stays in step with the picture.
     var pictureDelay: Double { lock.lock(); defer { lock.unlock() }; return smoothDelay }
@@ -265,7 +266,7 @@ final class Engine {
             let d = t - c
             if d > 0, d < 0.3 { smoothDelay = smoothDelay == 0 ? d : smoothDelay * 0.95 + d * 0.05 }
         }
-        if lastShown > 0 { showGaps.append((t - lastShown) * 1000) }
+        if lastShown > 0 { showGaps.append((t - lastShown) * 1000); pace.add(gap: t - lastShown, at: t) }
         lastShown = t
         lock.unlock()
         record("S,%@,%.4f,%.4f,%.4f\n", kind, t, due, capturedAt ?? 0)
@@ -294,6 +295,8 @@ final class Engine {
         /// Average brightness of a recent frame: 16 is black, 235 is white.
         var brightness = 0.0
         var delayMs = 0.0, generateMs = 0.0, upscaleMs = 0.0, arriveMs = 0.0
+        /// Frame rate of the slowest 1% of hand-overs in the last 10 s; 0 until there are enough.
+        var low1Fps = 0.0
         /// Everything on one line, for the log and the detailed display.
         var line = ""
     }
@@ -306,14 +309,15 @@ final class Engine {
             return (v.map { ($0 - m) * ($0 - m) }.reduce(0, +) / Double(v.count)).squareRoot()
         }
         let up = upscaleOn ? (upMs.isEmpty ? "upscale idle" : String(format: "upscale %.1f ms%@", med(upMs), nUpFail > 0 ? " (FAILED \(nUpFail))" : "")) : "upscale off"
-        let s = String(format: "%dx%d  real %d  gen %d%@  shown %d fps  spacing +/-%.1f ms  gaps>25ms %d  late %d  cuts %d  arrive %.0f ms  gen %.0f ms  %@  delay %.0f ms  %@  FG %@%@",
-                       width, height, nReal, nGen, nFail > 0 ? " (FAILED \(nFail))" : "", nShown, sd(showGaps), showGaps.filter { $0 > 25 }.count,
+        let s = String(format: "%dx%d  real %d  gen %d%@  shown %d fps  1%%low %.0f  spacing +/-%.1f ms  gaps>25ms %d  late %d  cuts %d  arrive %.0f ms  gen %.0f ms  %@  delay %.0f ms  %@  FG %@%@",
+                       width, height, nReal, nGen, nFail > 0 ? " (FAILED \(nFail))" : "", nShown, pace.low1, sd(showGaps), showGaps.filter { $0 > 25 }.count,
                        nLateGen, nCut, med(arriveMs), med(interpMs), up, med(delayMs), evenPacing ? "even" : "immediate", genOn ? "on" : "OFF", turbo ? "  turbo" : "")
         if let h = frameLog, !logBuf.isEmpty, let d = logBuf.data(using: .utf8) { h.write(d) }
         logBuf = ""
         let out = Stats(real: nReal, generated: nGen, shown: nShown, longGaps: showGaps.filter { $0 > 25 }.count, late: nLateGen,
                         arrived: nArrived, brightness: brightness,
-                        delayMs: med(delayMs), generateMs: med(interpMs), upscaleMs: upscaleOn ? med(upMs) : 0, arriveMs: med(arriveMs), line: s)
+                        delayMs: med(delayMs), generateMs: med(interpMs), upscaleMs: upscaleOn ? med(upMs) : 0, arriveMs: med(arriveMs),
+                        low1Fps: pace.low1, line: s)
         nReal = 0; nGen = 0; nShown = 0; nFail = 0; nLateGen = 0; nUpFail = 0; nArrived = 0; nCut = 0
         interpMs.removeAll(); delayMs.removeAll(); showGaps.removeAll(); upMs.removeAll(); arriveMs.removeAll()
         return out
