@@ -93,7 +93,8 @@ Plain keys while the window is in front. The same items are in the **Controls** 
 |---|---|
 | **G** | Frame generation on or off. The quickest way to see the difference. |
 | **U** | Upscaler on or off. It only does anything when the window is bigger than the picture. |
-| **K** | Sharpening on or off. Works together with the upscaler, so also only when the window is bigger than the picture. |
+| **K** | Next sharpening level: Off, Light, Medium (default), Strong. Only when the window is bigger than the picture. |
+| **D** | Next HDR level: Off (default), On, Strong. See [Picture menu](#picture-menu). |
 | **P** | HUD protection on or off: still parts of the picture (HUD text, crosshair, health bars) are copied from the real frame into generated ones, so they do not smear. |
 | **H** | 120 fps mode on or off: three generated frames per pair instead of one, at 720p. Restarts the picture. |
 | **A** | Sound on or off. |
@@ -102,6 +103,17 @@ Plain keys while the window is in front. The same items are in the **Controls** 
 | **F** | Full screen. |
 
 Pick a different capture device in the **Source** menu. Settings are remembered.
+
+### Picture menu
+
+- **Sharpening:** Off, Light, Medium, Strong. Applied while upscaling.
+- **Contrast** and **Colour:** Normal, More, Much More. Contrast is an S-curve that keeps black and white where
+  they are, so nothing clips; Colour scales saturation by 15% or 30%. Normal changes nothing.
+- **HDR:** turns the SDR picture into HDR on a screen that can show it (a MacBook Pro's XDR screen, an HDR
+  monitor), much like RTX Video HDR on Windows. Mid-tones stay almost where they were; highlights (sky, lights,
+  reflections) are expanded to about 600 nits (On) or 1000 nits (Strong), with normal white at 203 nits. It costs
+  GPU time: measured on an M4, generation went from 13 to 15-18 ms and the delay was sometimes 15 ms longer, with
+  the odd burst of late frames.
 
 ### The corner display
 
@@ -129,6 +141,7 @@ Nothing here is needed to play. It is for diagnosing problems and for experiment
   - **real / gen / shown:** real frames accepted, frames generated, frames handed to the display, per second.
   - **1%low:** the slowest 1% of hand-overs in the last 10 s, as a frame rate.
   - **cuts:** pairs taken for a cut to another shot, where nothing was generated.
+  - **skipped:** frames from the card replaced by a newer one before the app got to them (the app was busy).
   - **spacing, gaps>25ms:** how evenly frames were handed over. Good is near 0 and 0.
   - **late:** generated frames that were not ready for their slot.
   - **arrive:** how long after its timestamp a frame reaches the Mac. This is the capture card, not the app.
@@ -147,7 +160,10 @@ Nothing here is needed to play. It is for diagnosing problems and for experiment
    four overlapping tiles that are generated one after another and pasted back together. At a cut to another
    shot (the picture and its brightness histogram both change at once) nothing is generated, so there is no
    blend of two unrelated pictures.
-4. **Upscale.** Brightness is lightly sharpened, then MetalFX scales the frames to the window's real pixel size.
+4. **Upscale and adjust.** Brightness is lightly sharpened, contrast and colour are adjusted if asked for, then
+   MetalFX scales the frames to the window's real pixel size. With HDR on, a last pass turns the result into HDR10.
+   Frames are tagged with the sRGB transfer curve, not BT.709: macOS treats BT.709 as a camera curve (gamma 1.961)
+   and lifted the mid-tones, a washed-out look (mid-grey 126 shown as 139 instead of 128).
 5. **Pace.** The generated frame (or three) and then the real frame are handed to the display evenly spaced,
    on a fixed delay after capture, so motion is even no matter how long generation took.
 

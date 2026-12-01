@@ -206,11 +206,17 @@ final class FrameGenerator {
     }
 }
 
-/// Labels a frame as BT.709 video so the display and the upscaler interpret its colours the same way.
-func tagBT709(_ b: CVPixelBuffer) {
+/// Labels a frame's colours for the display: BT.709 matrix and primaries, and the sRGB transfer curve.
+///
+/// Not the BT.709 curve: macOS colour-manages that tag as a camera curve (Apple's simplified gamma 1.961) and
+/// lifts the mid-tones. Measured through Core Video's colour path to an sRGB display: a mid-grey code of 126
+/// came out as 139 instead of 128, 80 as 84 instead of 75, which is the washed-out, "pastel" look. A console's
+/// picture is made for a gamma 2.2 display and should be shown with its code values as they are, which the sRGB
+/// tag does exactly (126 -> 128), as Windows shows it. Black and white are the same either way.
+func tagVideo(_ b: CVPixelBuffer) {
     CVBufferSetAttachment(b, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
     CVBufferSetAttachment(b, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
-    CVBufferSetAttachment(b, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
+    CVBufferSetAttachment(b, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_sRGB, .shouldPropagate)
 }
 
 func hostNow() -> Double { CMClockGetTime(CMClockGetHostTimeClock()).seconds }

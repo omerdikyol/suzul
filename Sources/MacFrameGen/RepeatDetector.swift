@@ -8,22 +8,31 @@ struct RepeatDetector {
     /// Frames scoring below this are treated as repeats. Found automatically; 0 means "skip nothing".
     ///
     /// No fixed number suits every source and scene. Measured live: repeats score about 0.1 (a clean capture
-    /// card gives 0.00), real frames in a slow scene 0.3-2.5, and in motion 5 or more. Every 15 frames the last
-    /// 90 scores are sorted and the cut-off is put in the widest gap between the low group and the high group.
-    /// If there is no clear gap (a true 60 fps source, or a still picture) nothing is skipped.
+    /// card gives 0.00), real frames in a slow scene 0.3-2.5, and in motion 5 or more. Every 5 frames the last
+    /// 30 scores are sorted and the cut-off is put in the widest gap between the low group and the high group,
+    /// at most 1.0. If there is no clear gap (a true 60 fps source, or a still picture) nothing is skipped.
+    ///
+    /// It used to be the last 90 scores and a cut-off up to 3. Measured on a PS5 (three recordings, 2-3 minutes
+    /// each): after fast motion the old cut-off stayed high for 1.5 s, so when the scene slowed down, real new
+    /// frames scoring 1-2.8 were thrown away as repeats (a stutter), and repeats got through as new frames. PS5
+    /// repeats scored 0.25-0.73. Replaying the recorded scores (old -> new): two new frames in a row, mostly
+    /// repeats let through, 161 -> 75, 5412 -> 5315 and 837 -> 771; two repeats in a row, mostly real frames lost
+    /// (some are the game's own hitches), 39 -> 47, 147 -> 88 and 203 -> 161; and no frame scoring above 1 skipped.
     private(set) var threshold = 0.5
     private var recent: [Double] = []
+    private var learned = 0
 
     /// How long look-alike frames may be skipped before one is let through anyway, in seconds. Without a limit
     /// a nearly still scene, where real frames barely differ either, would freeze the picture. At 27 ms, repeats
     /// that simply arrived late were let through as new frames several times a second, so it is 45 ms.
     let maxHold = 0.045
 
-    mutating func reset() { threshold = 0.5; recent.removeAll() }
+    mutating func reset() { threshold = 0.5; recent.removeAll(); learned = 0 }
 
     mutating func learn(_ score: Double) {
-        recent.append(min(score, 50)); if recent.count > 90 { recent.removeFirst() }
-        guard recent.count >= 45, recent.count % 15 == 0 else { return }
+        recent.append(min(score, 50)); if recent.count > 30 { recent.removeFirst() }
+        learned += 1
+        guard recent.count >= 30, learned % 5 == 0 else { return }
         let v = recent.sorted(), n = v.count
         var best = 0.0, at = 0.0
         for i in (n / 5)..<(n * 4 / 5) {
@@ -31,7 +40,7 @@ struct RepeatDetector {
             if hi / lo > best { best = hi / lo; at = (lo * hi).squareRoot() }
         }
         // 1.7: in slow scenes the two groups were measured only about 3x apart (0.09 against 0.30).
-        threshold = best >= 1.7 ? min(at, 3) : (Self.cadenceThreshold(Array(recent.suffix(30))) ?? 0)
+        threshold = best >= 1.7 ? min(at, 1.0) : (Self.cadenceThreshold(recent) ?? 0)
     }
 
     /// Fallback for when the scores have no clear gap: look for the low-high-low-high rhythm of a 30 fps game in
@@ -39,7 +48,6 @@ struct RepeatDetector {
     /// slow scene against 0.27 for real frames (Xbox repeats scored 0.00), too close for the gap test above, so
     /// every frame was taken as new and nothing was generated. A true 60 fps source or a still picture has no
     /// rhythm and returns nil. One dropped frame flips the rhythm for a window; it returns nil until it settles.
-    /// Only the last 30 scores are passed in: with all 90, a motion burst kept it from locking on for 1.5 s.
     static func cadenceThreshold(_ r: [Double]) -> Double? {
         guard r.count >= 30 else { return nil }
         func median(_ p: Int) -> Double { let v = stride(from: p, to: r.count, by: 2).map { r[$0] }.sorted(); return v[v.count / 2] }

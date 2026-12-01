@@ -27,7 +27,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private let defaults = UserDefaults.standard
 
     private enum Key {
-        static let gen = "frameGeneration", upscale = "upscaler", sharpen = "sharpen", fps120 = "fps120", volume = "volume", hud = "hudProtection", muted = "muted", turbo = "turbo", even = "evenPacing", display = "showDisplay", detail = "detailedStats", device = "deviceID"
+        static let gen = "frameGeneration", upscale = "upscaler", sharpen = "sharpen", sharpenLevel = "sharpenLevel", contrast = "contrastLevel", colour = "colourLevel", hdr = "hdrLevel", fps120 = "fps120", volume = "volume", hud = "hudProtection", muted = "muted", turbo = "turbo", even = "evenPacing", display = "showDisplay", detail = "detailedStats", device = "deviceID"
     }
     private static let noCard = "No capture card found.\n\nPlug in a USB HDMI capture card. It will start by itself."
 
@@ -40,12 +40,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         buildWindow()
         buildMenus()
 
-        defaults.register(defaults: [Key.gen: true, Key.upscale: true, Key.sharpen: true, Key.fps120: false, Key.volume: 1.0, Key.hud: true, Key.muted: false, Key.turbo: true, Key.even: true, Key.display: true, Key.detail: false])
+        defaults.register(defaults: [Key.gen: true, Key.upscale: true, Key.sharpen: true, Key.sharpenLevel: 2, Key.contrast: 0, Key.colour: 0, Key.hdr: 0, Key.fps120: false, Key.volume: 1.0, Key.hud: true, Key.muted: false, Key.turbo: true, Key.even: true, Key.display: true, Key.detail: false])
         engine = Engine(layer: layer)
         engine.genOn = defaults.bool(forKey: Key.gen)
         engine.upscaleOn = defaults.bool(forKey: Key.upscale) && !options.has("--no-upscale")
         engine.turbo = defaults.bool(forKey: Key.turbo) && !options.has("--no-turbo")
-        engine.sharpenOn = defaults.bool(forKey: Key.sharpen)
+        // Sharpening used to be on/off: keep "off" from older versions.
+        if defaults.object(forKey: Key.sharpenLevel) == nil, !defaults.bool(forKey: Key.sharpen) { defaults.set(0, forKey: Key.sharpenLevel) }
+        applyPicture()
         engine.stillGuardOn = defaults.bool(forKey: Key.hud)
         engine.generator.framesBetween = defaults.bool(forKey: Key.fps120) || options.has("--120fps") ? 3 : 1
         engine.generator.allowTiles = !options.has("--no-tiles")
@@ -273,6 +275,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         case "g": toggleGen()
         case "u": toggleUpscale()
         case "k": toggleSharpen()
+        case "d": nextHDR()
         case "h": toggle120()
         case "p": toggleHud()
         case "a": toggleSound()
@@ -288,7 +291,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     @objc private func toggleGen() { engine.genOn.toggle(); defaults.set(engine.genOn, forKey: Key.gen); hud.say("Frame generation \(engine.genOn ? "on" : "off")") }
     @objc private func toggleUpscale() { engine.upscaleOn.toggle(); defaults.set(engine.upscaleOn, forKey: Key.upscale); hud.say("Upscaler \(engine.upscaleOn ? "on" : "off")") }
     @objc private func toggleHud() { engine.stillGuardOn.toggle(); defaults.set(engine.stillGuardOn, forKey: Key.hud); hud.say("HUD protection \(engine.stillGuardOn ? "on" : "off")") }
-    @objc private func toggleSharpen() { engine.sharpenOn.toggle(); defaults.set(engine.sharpenOn, forKey: Key.sharpen); hud.say("Sharpening \(engine.sharpenOn ? "on" : "off")") }
+    // Picture: sharpening strength (while upscaling) and the picture control. Levels are remembered.
+    private static let sharpenLevels: [(String, Float)] = [("Off", 0), ("Light", 0.2), ("Medium", 0.5), ("Strong", 1)]
+    private static let contrastLevels: [(String, Float)] = [("Normal", 0), ("More", 0.12), ("Much More", 0.25)]
+    private static let colourLevels: [(String, Float)] = [("Normal", 1), ("More", 1.15), ("Much More", 1.3)]
+    /// HDR highlight expansion: white at about 600 nits (On) or 1000 nits (Strong). See Upscaler.hdrBoost.
+    private static let hdrLevels: [(String, Float)] = [("Off", 0), ("On", 2), ("Strong", 4)]
+    private func level(_ key: String, _ count: Int) -> Int { min(max(defaults.integer(forKey: key), 0), count - 1) }
+    private func applyPicture() {
+        engine.sharpen = Self.sharpenLevels[level(Key.sharpenLevel, 4)].1
+        engine.contrast = Self.contrastLevels[level(Key.contrast, 3)].1
+        engine.saturation = Self.colourLevels[level(Key.colour, 3)].1
+        engine.hdrBoost = Self.hdrLevels[level(Key.hdr, 3)].1
+    }
+    @objc private func toggleSharpen() {     // K: next sharpening level
+        let n = (level(Key.sharpenLevel, 4) + 1) % 4
+        defaults.set(n, forKey: Key.sharpenLevel); applyPicture(); hud.say("Sharpening: \(Self.sharpenLevels[n].0)")
+    }
+    @objc private func setSharpen(_ i: NSMenuItem) { defaults.set(i.tag, forKey: Key.sharpenLevel); applyPicture(); hud.say("Sharpening: \(Self.sharpenLevels[i.tag].0)") }
+    @objc private func setContrast(_ i: NSMenuItem) { defaults.set(i.tag, forKey: Key.contrast); applyPicture(); hud.say("Contrast: \(Self.contrastLevels[i.tag].0)") }
+    @objc private func setHDR(_ i: NSMenuItem) { defaults.set(i.tag, forKey: Key.hdr); applyPicture(); hud.say("HDR: \(Self.hdrLevels[i.tag].0)") }
+    @objc private func nextHDR() {     // D: next HDR level
+        let n = (level(Key.hdr, 3) + 1) % 3
+        defaults.set(n, forKey: Key.hdr); applyPicture(); hud.say("HDR: \(Self.hdrLevels[n].0)")
+    }
+    @objc private func setColour(_ i: NSMenuItem) { defaults.set(i.tag, forKey: Key.colour); applyPicture(); hud.say("Colour: \(Self.colourLevels[i.tag].0)") }
     /// 120 fps generates three frames per pair, which only fits in time at 720p here, so it restarts the source.
     @objc private func toggle120() {
         let on = engine.generator.framesBetween == 1
@@ -375,7 +402,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let c = NSMenu(title: "Controls")
         item(c, "Frame Generation", #selector(toggleGen), "g", target: self)
         item(c, "Upscaler", #selector(toggleUpscale), "u", target: self)
-        item(c, "Sharpening", #selector(toggleSharpen), "k", target: self)
+        item(c, "Next Sharpening Level", #selector(toggleSharpen), "k", target: self)
         item(c, "120 fps (720p)", #selector(toggle120), "h", target: self)
         item(c, "HUD Protection", #selector(toggleHud), "p", target: self)
         item(c, "Sound", #selector(toggleSound), "a", target: self)
@@ -384,6 +411,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         c.addItem(.separator())
         item(c, "Show Frame Rate", #selector(toggleDisplay), "s", target: self)
         add(c)
+
+        let pic = NSMenu(title: "Picture")
+        func choices(_ title: String, _ levels: [(String, Float)], _ action: Selector) {
+            let head = NSMenuItem(title: title, action: nil, keyEquivalent: ""); head.isEnabled = false; pic.addItem(head)
+            for (n, l) in levels.enumerated() {
+                let i = NSMenuItem(title: "    " + l.0, action: action, keyEquivalent: ""); i.tag = n; i.target = self; pic.addItem(i)
+            }
+        }
+        choices("Sharpening (when upscaling)", Self.sharpenLevels, #selector(setSharpen(_:)))
+        pic.addItem(.separator())
+        choices("Contrast", Self.contrastLevels, #selector(setContrast(_:)))
+        pic.addItem(.separator())
+        choices("Colour", Self.colourLevels, #selector(setColour(_:)))
+        pic.addItem(.separator())
+        choices("HDR (on an HDR screen)", Self.hdrLevels, #selector(setHDR(_:)))
+        item(pic, "Next HDR Level", #selector(nextHDR), "d", target: self)
+        add(pic)
 
         // Things nobody needs while playing: they exist for diagnosing problems and for experiments.
         let adv = NSMenu(title: "Advanced")
@@ -424,7 +468,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         switch item.action {
         case #selector(toggleGen): item.state = engine.genOn ? .on : .off
         case #selector(toggleUpscale): item.state = engine.upscaleOn ? .on : .off
-        case #selector(toggleSharpen): item.state = engine.sharpenOn ? .on : .off
+        case #selector(setSharpen(_:)): item.state = item.tag == level(Key.sharpenLevel, 4) ? .on : .off
+        case #selector(setContrast(_:)): item.state = item.tag == level(Key.contrast, 3) ? .on : .off
+        case #selector(setHDR(_:)): item.state = item.tag == level(Key.hdr, 3) ? .on : .off
+        case #selector(setColour(_:)): item.state = item.tag == level(Key.colour, 3) ? .on : .off
         case #selector(toggleHud): item.state = engine.stillGuardOn ? .on : .off
         case #selector(toggle120): item.state = engine.generator.framesBetween == 3 ? .on : .off
         case #selector(toggleTurbo): item.state = engine.turbo ? .on : .off

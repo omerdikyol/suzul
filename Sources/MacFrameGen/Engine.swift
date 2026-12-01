@@ -18,9 +18,14 @@ final class Engine {
     // Switches, safe to flip while running.
     var genOn = true
     var upscaleOn = true
-    /// Sharpen while upscaling. Measured need: on a 2560x1440 monitor, 1080p stretched to full screen looked soft
+    /// Measured need for sharpening: on a 2560x1440 monitor, 1080p stretched to full screen looked soft
     /// next to the same picture shown 1:1. Only acts when the upscaler does.
-    var sharpenOn = true
+    /// Sharpening strength while upscaling, 0 (off) to 1.
+    var sharpen: Float = 0.5
+    /// Picture control: extra contrast (0 = none) and colour strength (1 = unchanged). See Upscaler.
+    var contrast: Float = 0, saturation: Float = 1
+    /// HDR highlight expansion, 0 = SDR. See Upscaler.hdrBoost.
+    var hdrBoost: Float = 0
     /// Copy still parts of the picture (the HUD) from the real frame into generated ones. See StillGuard.
     var stillGuardOn = true
     /// "Even" pacing shows every real frame a fixed delay after it was captured and puts the generated frame
@@ -100,6 +105,8 @@ final class Engine {
 
     private var slot: (CVPixelBuffer, Double)?
     private var slotLock = os_unfair_lock()
+    /// Frames from the source that were replaced before the engine got to them (guarded by slotLock).
+    private var nOverwritten = 0
     private let ingestLock = NSLock()
     private var worker: Thread?
 
@@ -111,7 +118,10 @@ final class Engine {
     /// or raising the thread's priority did not help; only this did. It costs one processor core.
     func submit(_ pb: CVPixelBuffer, _ captured: Double) {
         if !turbo { ingestLock.lock(); ingest(pb, captured); ingestLock.unlock(); return }
-        os_unfair_lock_lock(&slotLock); slot = (pb, captured); os_unfair_lock_unlock(&slotLock)   // newest frame wins
+        os_unfair_lock_lock(&slotLock)
+        if slot != nil { nOverwritten += 1 }       // the previous frame was never looked at
+        slot = (pb, captured)                      // newest frame wins
+        os_unfair_lock_unlock(&slotLock)
         if worker == nil {
             let t = Thread { [weak self] in
                 // Spin only while frames are arriving. With no picture for a second (card unplugged, console off)
@@ -173,16 +183,17 @@ final class Engine {
             lock.lock(); interpMs.append((r.seconds + hostNow() - t0) * 1000); if r.frames.isEmpty { nFail += 1 }; lock.unlock()
         }
         prev = cur; prevArrive = now; prevCap = cap
-        tagBT709(cur); mids.forEach(tagBT709)
+        tagVideo(cur); mids.forEach(tagVideo)
 
         // Upscale before the frames are scheduled, so its cost is part of the planned delay and not a late surprise.
         var curS = cur
         lock.lock(); let ow = outW, oh = outH; lock.unlock()
-        if upscaleOn, let up = upscaler, ow > width, oh > height {
+        let scale = upscaleOn && ow > width && oh > height, picture = contrast != 0 || saturation != 1 || hdrBoost > 0
+        if let up = upscaler, scale || picture {
             let t0 = hostNow()
             let frames = mids + [cur]
-            up.sharpen = sharpenOn ? 0.5 : 0
-            let done = up.run(frames, outW: ow, outH: oh)
+            up.sharpen = sharpen; up.contrast = contrast; up.saturation = saturation; up.hdrBoost = hdrBoost
+            let done = up.run(frames, outW: scale ? ow : width, outH: scale ? oh : height)
             var failed = 0
             for i in mids.indices { if let u = done[i] { mids[i] = u } else { failed += 1 } }
             if let u = done[frames.count - 1] { curS = u } else { failed += 1 }
@@ -300,6 +311,10 @@ final class Engine {
         /// Everything on one line, for the log and the detailed display.
         var line = ""
     }
+    private func takeOverwritten() -> Int {
+        os_unfair_lock_lock(&slotLock); defer { os_unfair_lock_unlock(&slotLock) }
+        let n = nOverwritten; nOverwritten = 0; return n
+    }
     func takeStats() -> Stats {
         lock.lock(); defer { lock.unlock() }
         func med(_ v: [Double]) -> Double { v.isEmpty ? 0 : v.sorted()[v.count / 2] }
@@ -309,9 +324,9 @@ final class Engine {
             return (v.map { ($0 - m) * ($0 - m) }.reduce(0, +) / Double(v.count)).squareRoot()
         }
         let up = upscaleOn ? (upMs.isEmpty ? "upscale idle" : String(format: "upscale %.1f ms%@", med(upMs), nUpFail > 0 ? " (FAILED \(nUpFail))" : "")) : "upscale off"
-        let s = String(format: "%dx%d  real %d  gen %d%@  shown %d fps  1%%low %.0f  spacing +/-%.1f ms  gaps>25ms %d  late %d  cuts %d  arrive %.0f ms  gen %.0f ms  %@  delay %.0f ms  %@  FG %@%@",
+        let s = String(format: "%dx%d  real %d  gen %d%@  shown %d fps  1%%low %.0f  spacing +/-%.1f ms  gaps>25ms %d  late %d  cuts %d  skipped %d  arrive %.0f ms  gen %.0f ms  %@  delay %.0f ms  %@  FG %@%@",
                        width, height, nReal, nGen, nFail > 0 ? " (FAILED \(nFail))" : "", nShown, pace.low1, sd(showGaps), showGaps.filter { $0 > 25 }.count,
-                       nLateGen, nCut, med(arriveMs), med(interpMs), up, med(delayMs), evenPacing ? "even" : "immediate", genOn ? "on" : "OFF", turbo ? "  turbo" : "")
+                       nLateGen, nCut, takeOverwritten(), med(arriveMs), med(interpMs), up, med(delayMs), evenPacing ? "even" : "immediate", genOn ? "on" : "OFF", turbo ? "  turbo" : "")
         if let h = frameLog, !logBuf.isEmpty, let d = logBuf.data(using: .utf8) { h.write(d) }
         logBuf = ""
         let out = Stats(real: nReal, generated: nGen, shown: nShown, longGaps: showGaps.filter { $0 > 25 }.count, late: nLateGen,
