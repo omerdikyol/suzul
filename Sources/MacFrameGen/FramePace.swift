@@ -14,6 +14,9 @@ struct FramePace {
         if let first = gaps.first, t - first.at > window { gaps.removeAll { t - $0.at > window } }
     }
 
+    /// The last `n` gaps in milliseconds, oldest first.
+    func recent(_ n: Int) -> [Double] { gaps.suffix(n).map { $0.gap * 1000 } }
+
     /// The 1% low in frames per second, or 0 with fewer than 100 gaps to judge by.
     var low1: Double { Self.low1(gaps.map { $0.gap }) }
 

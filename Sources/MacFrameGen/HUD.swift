@@ -22,6 +22,12 @@ final class HUD {
     var detailed = false { didSet { apply() } }
     /// False while there is nothing to report (no capture card), so stale numbers are not shown.
     var live = false { didSet { apply() } }
+    /// Show the 1% low after the frame rate.
+    var showLow = true
+    /// Which corner the counter sits in: 0 top left, 1 top right, 2 bottom left, 3 bottom right.
+    var corner = 0 { didSet { place() } }
+    private weak var parent: NSView?
+    private var placed: [NSLayoutConstraint] = []
 
     init(in parent: NSView) {
         func box(_ back: NSView, _ label: NSTextField, radius: CGFloat, padX: CGFloat, padY: CGFloat) {
@@ -49,17 +55,34 @@ final class HUD {
         toast.font = .systemFont(ofSize: 12, weight: .medium)
         toast.textColor = HUD.primary
         toastBack.alphaValue = 0
+        self.parent = parent
+        place()
         NSLayoutConstraint.activate([
-            panel.leadingAnchor.constraint(equalTo: parent.leadingAnchor, constant: 12),
-            panel.topAnchor.constraint(equalTo: parent.topAnchor, constant: 12),
-            detailBack.leadingAnchor.constraint(equalTo: parent.leadingAnchor, constant: 12),
-            detailBack.topAnchor.constraint(equalTo: panel.bottomAnchor, constant: 5),
-            detailBack.trailingAnchor.constraint(lessThanOrEqualTo: parent.trailingAnchor, constant: -12),
             toastBack.centerXAnchor.constraint(equalTo: parent.centerXAnchor),
             toastBack.bottomAnchor.constraint(equalTo: parent.bottomAnchor, constant: -28),
             toastBack.widthAnchor.constraint(lessThanOrEqualTo: parent.widthAnchor, constant: -40),
         ])
         apply()
+    }
+
+    /// Pins the counter (and the detailed line next to it) to the chosen corner.
+    private func place() {
+        guard let parent else { return }
+        NSLayoutConstraint.deactivate(placed)
+        let left = corner % 2 == 0, top = corner < 2
+        placed = [
+            left ? panel.leadingAnchor.constraint(equalTo: parent.leadingAnchor, constant: 12)
+                 : panel.trailingAnchor.constraint(equalTo: parent.trailingAnchor, constant: -12),
+            top ? panel.topAnchor.constraint(equalTo: parent.topAnchor, constant: 12)
+                : panel.bottomAnchor.constraint(equalTo: parent.bottomAnchor, constant: -12),
+            left ? detailBack.leadingAnchor.constraint(equalTo: parent.leadingAnchor, constant: 12)
+                 : detailBack.trailingAnchor.constraint(equalTo: parent.trailingAnchor, constant: -12),
+            top ? detailBack.topAnchor.constraint(equalTo: panel.bottomAnchor, constant: 5)
+                : detailBack.bottomAnchor.constraint(equalTo: panel.topAnchor, constant: -5),
+            left ? detailBack.trailingAnchor.constraint(lessThanOrEqualTo: parent.trailingAnchor, constant: -12)
+                 : detailBack.leadingAnchor.constraint(greaterThanOrEqualTo: parent.leadingAnchor, constant: 12),
+        ]
+        NSLayoutConstraint.activate(placed)
     }
 
     private func apply() {
@@ -82,7 +105,7 @@ final class HUD {
         add("\(s.shown)", digits, HUD.primary)
         add(" fps", plain, HUD.secondary)
         // The slowest 1% of the last 10 s, once there is enough to judge by.
-        if s.low1Fps > 0 {
+        if showLow, s.low1Fps > 0 {
             add("   1% low ", plain, HUD.secondary)
             add("\(Int(s.low1Fps.rounded()))", digits, HUD.secondary)
         }

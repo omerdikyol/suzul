@@ -57,6 +57,11 @@ final class Engine {
     private var lastShown = 0.0
     private var smoothDelay = 0.0
     private var pace = FramePace()
+    /// The last `n` times between hand-overs to the display, in milliseconds, oldest first. For the drawer's graph.
+    func recentFrameTimes(_ n: Int) -> [Double] { lock.lock(); defer { lock.unlock() }; return pace.recent(n) }
+    /// The last hand-overs to the display: when (host seconds) and whether it was a real frame. For the cadence strip.
+    func recentCadence() -> [(at: Double, real: Bool)] { lock.lock(); defer { lock.unlock() }; return cadence }
+    private var cadence: [(at: Double, real: Bool)] = []
     /// Smoothed time from a real frame's capture to its hand-over to the display, in seconds (0 until known).
     /// The sound is held back by this much so it stays in step with the picture.
     var pictureDelay: Double { lock.lock(); defer { lock.unlock() }; return smoothDelay }
@@ -278,6 +283,7 @@ final class Engine {
             if d > 0, d < 0.3 { smoothDelay = smoothDelay == 0 ? d : smoothDelay * 0.95 + d * 0.05 }
         }
         if lastShown > 0 { showGaps.append((t - lastShown) * 1000); pace.add(gap: t - lastShown, at: t) }
+        cadence.append((t, kind == "R")); if cadence.count > 240 { cadence.removeFirst(cadence.count - 240) }
         lastShown = t
         lock.unlock()
         record("S,%@,%.4f,%.4f,%.4f\n", kind, t, due, capturedAt ?? 0)

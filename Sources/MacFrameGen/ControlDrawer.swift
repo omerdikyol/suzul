@@ -1,0 +1,582 @@
+import SwiftUI
+
+/// What the sidebar shows and what it can change. AppDelegate fills it in (`syncDrawer`) and carries out changes
+/// (`change`), so the sidebar, the keys and the menus always agree.
+@MainActor
+final class DrawerModel: ObservableObject {
+    struct Device: Hashable, Identifiable {
+        let id: String
+        let name: String
+        /// Its best video mode, e.g. "1920×1080 at 60 fps, uncompressed".
+        let mode: String
+        /// Looks like a capture card (not a webcam or a virtual camera).
+        let isCard: Bool
+    }
+    enum Change {
+        case frameGen(Bool), fps120(Bool), hudProtection(Bool), fastGen(Bool), evenPacing(Bool)
+        case upscaler(Bool), sharpen(Int), contrast(Int), colour(Int), hdr(Int)
+        case muted(Bool), volume(Double)
+        case showCounter(Bool), showLow(Bool), showDetail(Bool), corner(Int)
+        case device(String), finishSetup(String)
+    }
+
+    // Live numbers.
+    @Published var real = 0
+    @Published var shown = 0
+    @Published var low1 = 0.0
+    @Published var delayMs = 0.0
+    @Published var genMs = 0.0
+    @Published var size = ""
+    @Published var frameTimes: [Double] = []
+    struct Tick { let at: Double; let real: Bool }
+    /// Recent frames shown (for the cadence strip) and the time the strip is drawn up to.
+    @Published var ticks: [Tick] = []
+    @Published var tickNow = 0.0
+    // Settings.
+    @Published var frameGen = true
+    @Published var fps120 = false
+    @Published var hudProtection = true
+    @Published var fastGen = true
+    @Published var evenPacing = true
+    @Published var upscaler = true
+    @Published var sharpen = 2
+    @Published var contrast = 0
+    @Published var colour = 0
+    @Published var hdr = 0
+    @Published var muted = false
+    @Published var volume = 1.0
+    @Published var showCounter = true
+    @Published var showLow = true
+    @Published var showDetail = false
+    @Published var corner = 0
+    @Published var devices: [Device] = []
+    @Published var device = ""
+    /// First launch (no device chosen yet): the setup sheet is shown.
+    @Published var needsSetup = false
+    @Published var showHelp = false
+
+    var change: (Change) -> Void = { _ in }
+}
+
+/// The settings sidebar. Suzul's look: colours from İznik tiles (cobalt, turquoise, coral on deep ink, text in a
+/// warm off-white), no gradients, thin single-colour glyphs, choices marked by an underline. The centrepiece is
+/// the cadence strip: every frame shown, real ones tall and solid, generated ones short and hollow.
+struct ControlDrawer: View {
+    @ObservedObject var m: DrawerModel
+
+    static let ink = Color(red: 0.055, green: 0.07, blue: 0.105)
+    static let cobalt = Color(red: 0.20, green: 0.38, blue: 0.70)
+    static let accent = Color(red: 0.27, green: 0.73, blue: 0.70)      // turquoise
+    static let coral = Color(red: 0.86, green: 0.36, blue: 0.30)
+    static let cream = Color(red: 0.93, green: 0.90, blue: 0.84)
+    static let dim = Color(red: 0.93, green: 0.90, blue: 0.84).opacity(0.5)
+    static let line = Color(red: 0.93, green: 0.90, blue: 0.84).opacity(0.09)
+
+    var body: some View {
+        VStack(spacing: 0) {
+            title.padding(.horizontal, 20).padding(.top, 16).padding(.bottom, 12)
+            hero.padding(.horizontal, 20).padding(.bottom, 16)
+            Rectangle().fill(Self.line).frame(height: 1)
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 24) {
+                    section("Motion") {
+                        switchRow("wand.and.rays", "Frame generation", "G", bind(\.frameGen, Change.frameGen), Help.frameGen)
+                        switchRow("forward", "120 fps", "H", bind(\.fps120, Change.fps120), Help.fps120)
+                        switchRow("text.viewfinder", "HUD protection", "P", bind(\.hudProtection, Change.hudProtection), Help.hudProtection)
+                    }
+                    section("Picture") {
+                        switchRow("arrow.up.left.and.arrow.down.right", "Upscaler", "U", bind(\.upscaler, Change.upscaler), Help.upscaler)
+                        choiceRow("triangle", "Sharpening", "K", ["off", "light", "medium", "strong"], bind(\.sharpen, Change.sharpen), Help.sharpening)
+                        choiceRow("circle.lefthalf.filled", "Contrast", nil, ["normal", "more", "most"], bind(\.contrast, Change.contrast), Help.contrast)
+                        choiceRow("drop", "Colour", nil, ["normal", "more", "most"], bind(\.colour, Change.colour), Help.colour)
+                        choiceRow("sun.max", "HDR", "D", ["off", "on", "strong"], bind(\.hdr, Change.hdr), Help.hdr)
+                    }
+                    section("Sound") {
+                        switchRow("speaker.wave.2", "Sound", "A", Binding(get: { !m.muted }, set: { m.change(.muted(!$0)) }), Help.sound)
+                        HStack(spacing: 12) {
+                            Color.clear.frame(width: 16)
+                            Slider(value: Binding(get: { m.volume }, set: { m.change(.volume(($0 * 20).rounded() / 20)) }), in: 0...1)
+                                .tint(Self.accent).controlSize(.mini)
+                            Text("\(Int((m.volume * 100).rounded()))").font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(Self.dim).frame(width: 26, alignment: .trailing)
+                        }
+                        .opacity(m.muted ? 0.35 : 1)
+                        .help("Volume. Keys: − and =")
+                    }
+                    section("Display") {
+                        switchRow("number", "Frame-rate counter", "S", bind(\.showCounter, Change.showCounter), Help.counter)
+                        switchRow("chart.bar.xaxis", "1% low in the counter", nil, bind(\.showLow, Change.showLow), Help.low1)
+                        switchRow("list.bullet", "Detailed numbers", nil, bind(\.showDetail, Change.showDetail), Help.detail)
+                        choiceRow("rectangle.inset.topleft.filled", "Counter corner", nil, ["↖", "↗", "↙", "↘"], bind(\.corner, Change.corner), Help.corner)
+                    }
+                    section("Source") {
+                        if m.devices.isEmpty {
+                            Text("No capture card found. Plug one in; it starts by itself.")
+                                .font(.system(size: 12)).foregroundStyle(Self.dim).fixedSize(horizontal: false, vertical: true)
+                        }
+                        ForEach(m.devices) { d in deviceRow(d, selected: d.id == m.device) { m.change(.device(d.id)) } }
+                        Button { m.needsSetup = true } label: {
+                            Text("Setup guide →").font(.system(size: 12)).foregroundStyle(Self.accent)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    section("Advanced", open: false) {
+                        switchRow("bolt", "Fast generation", nil, bind(\.fastGen, Change.fastGen), Help.fastGen)
+                        switchRow("metronome", "Even frame pacing", nil, bind(\.evenPacing, Change.evenPacing), Help.pacing)
+                    }
+                }
+                .padding(.horizontal, 20).padding(.vertical, 18)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Self.ink)
+        .overlay(alignment: .leading) { Rectangle().fill(Self.line).frame(width: 1) }
+        .environment(\.colorScheme, .dark)
+        .sheet(isPresented: $m.needsSetup) { SetupSheet(m: m) }
+        .sheet(isPresented: $m.showHelp) { HelpSheet(close: { m.showHelp = false }) }
+    }
+
+    private typealias Change = DrawerModel.Change
+
+    // MARK: Title and hero
+
+    private var title: some View {
+        HStack(alignment: .center, spacing: 8) {
+            Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 24, height: 24)
+            Text("suzul").font(.system(size: 19, weight: .medium, design: .serif)).foregroundStyle(Self.cream)
+            Spacer()
+            Button { m.showHelp = true } label: {
+                Text("help").font(.system(size: 11.5)).foregroundStyle(Self.dim)
+                    .padding(.horizontal, 8).padding(.vertical, 3)
+                    .overlay(Capsule().stroke(Self.line, lineWidth: 1))
+            }
+            .buttonStyle(.plain).help("What everything does, and how it works")
+        }
+    }
+
+    private var hero: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text("\(m.shown)").font(.system(size: 44, weight: .light, design: .serif)).foregroundStyle(Self.cream)
+                    .contentTransition(.numericText())
+                VStack(alignment: .leading, spacing: 0) {
+                    Text("frames a second").font(.system(size: 11)).foregroundStyle(Self.dim)
+                    Text("from \(m.real) real").font(.system(size: 11)).foregroundStyle(Self.dim)
+                }
+            }
+            .help(Help.fps)
+            CadenceStrip(ticks: m.ticks, now: m.tickNow)
+                .frame(height: 34)
+                .help(Help.graph)
+            HStack(spacing: 14) {
+                figure("1% low", m.low1 > 0 ? "\(Int(m.low1.rounded()))" : "–", bad: m.low1 > 0 && m.low1 < 50).help(Help.low1.short)
+                figure("delay", "\(Int(m.delayMs.rounded())) ms", bad: false).help(Help.delay)
+                figure("gen", "\(Int(m.genMs.rounded())) ms", bad: m.genMs > 20).help(Help.gen)
+                Spacer()
+            }
+        }
+    }
+
+    private func figure(_ label: String, _ value: String, bad: Bool) -> some View {
+        HStack(spacing: 5) {
+            Text(label).font(.system(size: 11)).foregroundStyle(Self.dim)
+            Text(value).font(.system(size: 12, weight: .medium, design: .monospaced)).foregroundStyle(bad ? Self.coral : Self.cream)
+        }
+    }
+
+    // MARK: Building blocks
+
+    private func section<Content: View>(_ title: String, open: Bool = true, @ViewBuilder _ content: () -> Content) -> some View {
+        FoldingSection(title: title, defaultOpen: open, content: content())
+    }
+
+    private func glyph(_ name: String) -> some View {
+        Image(systemName: name).font(.system(size: 11.5, weight: .light)).foregroundStyle(Self.dim).frame(width: 16)
+    }
+
+    private func rowLabel(_ title: String, _ key: String?, _ info: Help.Entry) -> some View {
+        HStack(spacing: 5) {
+            Text(title).font(.system(size: 13)).foregroundStyle(Self.cream)
+            InfoButton(entry: info)
+        }
+        .help(info.short + (key.map { "  Key: \($0)" } ?? ""))
+    }
+
+    private func switchRow(_ sym: String, _ title: String, _ key: String?, _ value: Binding<Bool>, _ info: Help.Entry) -> some View {
+        HStack(spacing: 12) {
+            glyph(sym)
+            rowLabel(title, key, info)
+            Spacer(minLength: 4)
+            Toggle("", isOn: value).labelsHidden().toggleStyle(TileSwitch())
+        }
+    }
+
+    private func choiceRow(_ sym: String, _ title: String, _ key: String?, _ options: [String], _ value: Binding<Int>, _ info: Help.Entry) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) { glyph(sym); rowLabel(title, key, info); Spacer() }
+            UnderlineChoice(options: options, selection: value).padding(.leading, 28)
+        }
+    }
+
+    private func deviceRow(_ d: DrawerModel.Device, selected: Bool, pick: @escaping () -> Void) -> some View {
+        Button(action: pick) {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: selected ? "smallcircle.filled.circle" : "circle").font(.system(size: 11, weight: .light))
+                    .foregroundStyle(selected ? Self.accent : Self.dim).frame(width: 16).padding(.top, 2)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(d.name).font(.system(size: 13)).foregroundStyle(Self.cream)
+                    Text(d.mode).font(.system(size: 11)).foregroundStyle(Self.dim)
+                }
+                Spacer()
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func bind(_ path: KeyPath<DrawerModel, Bool>, _ make: @escaping (Bool) -> Change) -> Binding<Bool> {
+        Binding(get: { m[keyPath: path] }, set: { m.change(make($0)) })
+    }
+    private func bind(_ path: KeyPath<DrawerModel, Int>, _ make: @escaping (Int) -> Change) -> Binding<Int> {
+        Binding(get: { m[keyPath: path] }, set: { m.change(make($0)) })
+    }
+}
+
+/// A settings section whose title folds it away or opens it again. Remembered between launches.
+struct FoldingSection<Content: View>: View {
+    let title: String
+    let content: Content
+    @AppStorage private var open: Bool
+    init(title: String, defaultOpen: Bool, content: Content) {
+        self.title = title; self.content = content
+        _open = AppStorage(wrappedValue: defaultOpen, "section.\(title)")
+    }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 13) {
+            Button { withAnimation(.easeOut(duration: 0.15)) { open.toggle() } } label: {
+                HStack(spacing: 10) {
+                    Text(title.uppercased()).font(.system(size: 10.5, weight: .semibold)).kerning(1.8).foregroundStyle(ControlDrawer.accent)
+                    Rectangle().fill(ControlDrawer.line).frame(height: 1)
+                    Text(open ? "−" : "+").font(.system(size: 12, weight: .medium, design: .monospaced)).foregroundStyle(ControlDrawer.dim)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(open ? "Hide \(title.lowercased()) settings" : "Show \(title.lowercased()) settings")
+            if open { content }
+        }
+    }
+}
+
+/// The small "i" next to a setting: a popover with the longer explanation.
+struct InfoButton: View {
+    let entry: Help.Entry
+    @State private var open = false
+    var body: some View {
+        Button { open.toggle() } label: {
+            Image(systemName: "info.circle").font(.system(size: 10, weight: .light)).foregroundStyle(ControlDrawer.dim)
+        }
+        .buttonStyle(.plain)
+        .popover(isPresented: $open, arrowEdge: .leading) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(entry.title).font(.system(size: 13, weight: .semibold))
+                Text(entry.long).font(.system(size: 12)).fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(14).frame(width: 300)
+        }
+    }
+}
+
+/// On/off switch: a small square-cornered track, cobalt when on.
+struct TileSwitch: ToggleStyle {
+    func makeBody(configuration c: Configuration) -> some View {
+        Button { c.isOn.toggle() } label: {
+            RoundedRectangle(cornerRadius: 4).fill(c.isOn ? ControlDrawer.cobalt : ControlDrawer.cream.opacity(0.1))
+                .frame(width: 30, height: 16)
+                .overlay(alignment: c.isOn ? .trailing : .leading) {
+                    RoundedRectangle(cornerRadius: 2.5).fill(c.isOn ? ControlDrawer.cream : ControlDrawer.cream.opacity(0.45))
+                        .frame(width: 12, height: 12).padding(2)
+                }
+                .animation(.easeOut(duration: 0.12), value: c.isOn)
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// A choice set like type: the options as words, the chosen one in full colour with a turquoise line under it
+/// that slides when the choice changes.
+struct UnderlineChoice: View {
+    let options: [String]
+    @Binding var selection: Int
+    @Namespace private var ns
+    var body: some View {
+        HStack(spacing: 16) {
+            ForEach(options.indices, id: \.self) { i in
+                let on = selection == i
+                Button { withAnimation(.easeOut(duration: 0.18)) { selection = i } } label: {
+                    VStack(spacing: 4) {
+                        Text(options[i]).font(.system(size: 12, weight: on ? .medium : .regular))
+                            .foregroundStyle(on ? ControlDrawer.cream : ControlDrawer.dim)
+                        ZStack {
+                            Rectangle().fill(Color.clear).frame(height: 2)
+                            if on { Rectangle().fill(ControlDrawer.accent).frame(height: 2).matchedGeometryEffect(id: "line", in: ns) }
+                        }
+                    }
+                    .fixedSize()
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            Spacer(minLength: 0)
+        }
+    }
+}
+
+/// The cadence strip: the last second of frames reaching the screen, placed by time, newest on the right.
+/// Real frames from the console are tall and solid, generated ones short and hollow; smooth 60 fps reads as an even
+/// tall-short rhythm. A frame that came late (a stutter) leaves a gap and is marked coral.
+struct CadenceStrip: View {
+    var ticks: [DrawerModel.Tick]
+    var now: Double
+    var body: some View {
+        Canvas { ctx, size in
+            let span = 1.0
+            ctx.fill(Path(CGRect(x: 0, y: size.height - 1, width: size.width, height: 1)), with: .color(ControlDrawer.line))
+            var prev: Double?
+            for t in ticks where now - t.at <= span {
+                let x = size.width * CGFloat(1 - (now - t.at) / span)
+                let late = prev.map { t.at - $0 > 0.025 } ?? false
+                prev = t.at
+                let h: CGFloat = t.real ? size.height - 4 : (size.height - 4) * 0.5
+                let r = CGRect(x: x - 1.5, y: size.height - 1 - h, width: 3, height: h)
+                let colour = late ? ControlDrawer.coral : (t.real ? ControlDrawer.accent : ControlDrawer.cobalt)
+                if t.real { ctx.fill(Path(roundedRect: r, cornerRadius: 1), with: .color(colour)) }
+                else { ctx.stroke(Path(roundedRect: r.insetBy(dx: 0.5, dy: 0.5), cornerRadius: 1), with: .color(colour), lineWidth: 1) }
+            }
+        }
+    }
+}
+
+// MARK: - First launch
+
+/// Shown on first launch, and from "Setup guide…": how to set up the console, then pick the capture device.
+struct SetupSheet: View {
+    @ObservedObject var m: DrawerModel
+    @State private var pick = ""
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Welcome to \(AppInfo.name)").font(.system(size: 22, weight: .bold, design: .rounded))
+                Text("Smooth 60 fps from a 30 fps console, through a USB capture card.").foregroundStyle(.secondary)
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                step("1", "Console", "Set video output to 1080p at 60 Hz, with HDR off. On a PlayStation, also turn HDCP off (Settings › System › HDMI), or the picture stays black.")
+                step("2", "Cables", "Console HDMI out → capture card → the card's USB plug into a USB 3 port on the Mac.")
+                step("3", "Capture device", "Pick it below. Cards that send uncompressed 1080p at 60 fps work best.")
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                if m.devices.isEmpty {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("Waiting for a capture card… plug it in.").foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 8)
+                }
+                ForEach(m.devices) { d in
+                    Button { pick = d.id } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: pick == d.id ? "largecircle.fill.circle" : "circle")
+                                .foregroundStyle(pick == d.id ? ControlDrawer.accent : .secondary)
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(d.name).font(.system(size: 13, weight: .medium))
+                                    if d.isCard, d.id == m.devices.first(where: { $0.isCard })?.id {
+                                        Text("Recommended").font(.system(size: 10, weight: .semibold))
+                                            .padding(.horizontal, 6).padding(.vertical, 1)
+                                            .background(ControlDrawer.accent.opacity(0.2), in: Capsule()).foregroundStyle(ControlDrawer.accent)
+                                    }
+                                }
+                                Text(d.mode).font(.system(size: 11)).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                        }
+                        .padding(10)
+                        .background(Color.primary.opacity(pick == d.id ? 0.08 : 0.03), in: RoundedRectangle(cornerRadius: 8))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            HStack {
+                Text("You can change this later under Source.").font(.system(size: 11)).foregroundStyle(.secondary)
+                Spacer()
+                Button("Start") { m.change(.finishSetup(pick)) }
+                    .keyboardShortcut(.defaultAction).disabled(pick.isEmpty)
+            }
+        }
+        .padding(24).frame(width: 480)
+        .onAppear { pick = m.device.isEmpty ? (m.devices.first(where: { $0.isCard }) ?? m.devices.first)?.id ?? "" : m.device }
+        .onChange(of: m.devices) { _, d in if pick.isEmpty { pick = (d.first(where: { $0.isCard }) ?? d.first)?.id ?? "" } }
+    }
+
+    private func step(_ n: String, _ title: String, _ text: String) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Text(n).font(.system(size: 11, weight: .bold, design: .rounded)).frame(width: 20, height: 20)
+                .background(ControlDrawer.accent.opacity(0.2), in: Circle()).foregroundStyle(ControlDrawer.accent)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.system(size: 13, weight: .semibold))
+                Text(text).font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+}
+
+// MARK: - Help
+
+/// The help page: what every setting does, the keys, and fixes for common problems.
+struct HelpSheet: View {
+    let close: () -> Void
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("\(AppInfo.name) help").font(.system(size: 18, weight: .bold, design: .rounded))
+                Spacer()
+                Button("Done", action: close).keyboardShortcut(.cancelAction)
+            }
+            .padding(.horizontal, 22).padding(.vertical, 14)
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 22) {
+                    block("How it works", Help.overview)
+                    ForEach(Help.groups, id: \.0) { g in
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text(g.0).font(.system(size: 14, weight: .semibold))
+                            ForEach(g.1, id: \.title) { e in
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(e.title).font(.system(size: 12.5, weight: .semibold))
+                                    Text(e.long).font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                        }
+                    }
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Under the hood").font(.system(size: 14, weight: .semibold))
+                        ForEach(Help.technology, id: \.title) { e in
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(e.title).font(.system(size: 12.5, weight: .semibold))
+                                Text(e.long).font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Keys").font(.system(size: 14, weight: .semibold))
+                        ForEach(Help.keys, id: \.0) { k in
+                            HStack(alignment: .top) {
+                                Text(k.0).font(.system(size: 12, weight: .semibold, design: .monospaced)).frame(width: 70, alignment: .leading)
+                                Text(k.1).font(.system(size: 12)).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("If something looks wrong").font(.system(size: 14, weight: .semibold))
+                        ForEach(Help.troubleshooting, id: \.title) { e in
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(e.title).font(.system(size: 12.5, weight: .semibold))
+                                Text(e.long).font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                }
+                .padding(22)
+            }
+        }
+        .frame(width: 560, height: 620)
+    }
+
+    private func block(_ title: String, _ text: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title).font(.system(size: 14, weight: .semibold))
+            Text(text).font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+/// Every explanation in one place: the hover text (short), the "i" popover and the help page (long).
+enum Help {
+    struct Entry { let title: String; let short: String; let long: String }
+
+    static let overview = """
+    A 30 fps game in a 60 Hz signal sends every frame twice. \(AppInfo.name) drops the repeats, uses Apple's frame \
+    interpolator to make the frame halfway between each pair of real ones, sharpens and scales the picture to your \
+    screen, and shows real and generated frames evenly spaced: 30 fps in, 60 fps on screen. The price is about \
+    30 ms of extra delay, which you can feel in fast, twitchy games.
+    """
+
+    static let frameGen = Entry(title: "Frame generation", short: "Makes a new frame between every two real ones: 30 fps becomes 60.",
+        long: "Makes the frame halfway between every two real frames, so a 30 fps game reaches the screen at 60 fps. Adds about 30 ms of delay. Off shows the console's frames as they are.")
+    static let fps120 = Entry(title: "120 fps", short: "Three generated frames per pair: 30 becomes 120, at 720p.",
+        long: "Generates three frames between each pair instead of one, for 120 fps. To fit in time on this Mac it runs at 720p, so the picture is softer, and it adds about 10 ms more delay. Set your screen to 120 Hz for it. Changing it restarts the picture for a moment.")
+    static let hudProtection = Entry(title: "HUD protection", short: "Keeps still HUD text, crosshair and bars sharp in generated frames.",
+        long: "Parts of the picture that are the same in both real frames, like HUD text, the crosshair or health bars, are copied straight into the generated frame instead of being smeared with the motion around them. Things that move or are see-through, like a rotating minimap, are not protected.")
+    static let upscaler = Entry(title: "Upscaler", short: "Scales the picture to your screen's real pixels with MetalFX.",
+        long: "When the window is bigger than the picture, Apple's MetalFX scaler enlarges it to your screen's real pixel size, which is sharper than plain stretching. It does nothing when the window is the picture's size or smaller.")
+    static let sharpening = Entry(title: "Sharpening", short: "Crisper edges while upscaling. K cycles the levels.",
+        long: "Sharpens edges before upscaling, the way AMD's CAS does: strongly on soft detail, gently on edges that are already hard, so no bright halos. Only applies while upscaling, so a window at the picture's own size stays untouched.")
+    static let contrast = Entry(title: "Contrast", short: "More mid-tone contrast; black and white stay put.",
+        long: "Adds contrast in the mid-tones with a gentle S-curve. Pure black and pure white do not move, so nothing clips. Normal shows the console's picture unchanged.")
+    static let colour = Entry(title: "Colour", short: "Stronger colours: +15% or +30% saturation.",
+        long: "Makes colours stronger by 15% (More) or 30% (Much more) without changing brightness. Normal shows the console's colours unchanged.")
+    static let hdr = Entry(title: "HDR", short: "Turns the picture into HDR on an HDR screen. D cycles.",
+        long: "On a screen that can show HDR (a MacBook Pro's XDR screen, an HDR monitor), brightens highlights like the sky, lights and reflections to about 600 nits (On) or 1000 nits (Strong), while mid-tones stay nearly where they were. Similar to RTX Video HDR. Costs a little GPU time, so it can add a few milliseconds of delay.")
+    static let sound = Entry(title: "Sound", short: "The game's sound, delayed to match the picture.",
+        long: "Plays the capture card's sound, held back by exactly as much as the picture is, so voices stay in step with lips. Volume: the slider, or − and = on the keyboard.")
+    static let counter = Entry(title: "Frame-rate counter", short: "The small counter in the corner of the game.",
+        long: "Shows 30 → 60 fps in the corner of the game: frames from the console each second, then frames reaching your screen. S shows or hides it.")
+    static let low1 = Entry(title: "1% low", short: "The frame rate of the slowest 1% of frames in the last 10 s.",
+        long: "The frame rate of the slowest 1% of frames over the last 10 seconds, the way tools like RTSS report it. An average of 60 can hide stutter; the 1% low shows it. It reads low for about 10 seconds after the picture starts.")
+    static let detail = Entry(title: "Detailed numbers", short: "Everything the app measures, once a second.",
+        long: "A line under the counter with every measurement: real, generated and shown frames, the 1% low, spacing, late frames, cuts, delay and timings. The same line is written to the log in ~/Library/Logs.")
+    static let corner = Entry(title: "Counter position", short: "Which corner of the game the counter sits in.",
+        long: "Puts the counter in any corner of the game, so it does not cover the game's own HUD.")
+    static let fastGen = Entry(title: "Fast generation", short: "Keeps one CPU core busy so generation is twice as fast.",
+        long: "Keeps one CPU core busy while frames arrive, which makes Apple's interpolator about twice as fast (9 ms instead of 16) and cuts delay. Off saves power.")
+    static let pacing = Entry(title: "Even frame pacing", short: "Shows frames at evenly spaced times. Leave it on.",
+        long: "Shows each generated frame exactly halfway between two real ones, on a fixed delay, so motion is even no matter how long generation took. Off shows frames the moment they are ready: a few milliseconds quicker, visibly less smooth.")
+
+    static let fps = "Frames reaching your screen each second, and how many of them came from the console."
+    static let delay = "Time from the card capturing a frame to it being handed to the display. Not the full button-to-screen delay."
+    static let gen = "Time to generate one in-between frame. Amber above 20 ms: the Mac is struggling to keep up."
+    static let graph = "Time between frames reaching your screen, newest on the right. Even low bars are smooth; tall amber or red bars are stutters."
+
+    static let groups: [(String, [Entry])] = [
+        ("Motion", [frameGen, fps120, hudProtection]),
+        ("Picture", [upscaler, sharpening, contrast, colour, hdr]),
+        ("Sound and display", [sound, counter, low1, detail, corner]),
+        ("Advanced", [fastGen, pacing]),
+    ]
+    static let keys: [(String, String)] = [
+        ("Tab", "Show or hide the settings sidebar"), ("F", "Game only, full screen; Esc comes back"),
+        ("G", "Frame generation"), ("H", "120 fps"), ("P", "HUD protection"), ("U", "Upscaler"),
+        ("K", "Next sharpening level"), ("D", "Next HDR level"), ("A", "Sound on or off"), ("− / =", "Volume down / up"),
+        ("S", "Frame-rate counter"),
+    ]
+    /// How it works, technology by technology. Everything is Apple's own frameworks; no third-party code.
+    static let technology: [Entry] = [
+        Entry(title: "Capture: AVFoundation", short: "", long: "The USB capture card is read as a standard video device (UVC) with AVFoundation, uncompressed 1080p at 60 Hz in a 4:2:0 YUV layout, with the card's own timestamps so timing does not depend on when the Mac happened to receive a frame."),
+        Entry(title: "Finding the real frames", short: "", long: "A 30 fps game sends each frame twice in a 60 Hz signal. Each frame is compared with the last real one on a sparse grid of pixels; the cut-off between 'same' and 'new' is learned from the last half second of play, and when the numbers are too close (slow scenes, a PS5's slightly noisy repeats) the low-high-low-high rhythm of a 30 fps game decides."),
+        Entry(title: "Frame generation: VideoToolbox", short: "", long: "The in-between frames come from VTLowLatencyFrameInterpolation, Apple's machine-learning frame interpolator in VideoToolbox (macOS 26 and later), which runs on the Mac's GPU and Neural Engine. Where macOS limits it to 1280×720 per pass (macOS 26.6), 1080p is generated as four overlapping tiles and stitched back together. 120 fps asks it for the frames at 1/4, 1/2 and 3/4."),
+        Entry(title: "Scene cuts and HUD protection", short: "", long: "A cut to another shot is detected when both the picture and its brightness histogram change at once; then nothing is generated, so you never see a blend of two unrelated pictures. HUD protection compares the two real frames in 4×4-pixel blocks and copies blocks that did not change straight into the generated frame."),
+        Entry(title: "Picture: Metal and MetalFX", short: "", long: "A Metal compute shader converts each frame to RGB and applies sharpening (in the style of AMD's contrast-adaptive sharpening), contrast and colour. Apple's MetalFX spatial scaler then enlarges it to your screen's real pixels. Frames are tagged with the sRGB transfer curve so macOS shows the console's colours as they are; the usual video tag makes macOS lift the mid-tones."),
+        Entry(title: "HDR: HDR10 and EDR", short: "", long: "With HDR on, a last GPU pass converts the picture to HDR10: linear light, highlights expanded to 600 or 1000 nits, BT.2020 colours, the PQ (SMPTE ST 2084) curve, 10 bits. macOS then shows it with Extended Dynamic Range, the extra brightness of XDR and HDR screens."),
+        Entry(title: "Pacing and display", short: "", long: "Real and generated frames are handed to an AVSampleBufferDisplayLayer at evenly spaced times on precise timers, on a fixed delay after capture, so motion stays even however long generation took. The app asks ProMotion screens for a steady 120 Hz."),
+        Entry(title: "Sound: AVAudioEngine", short: "", long: "The card's sound is played through AVAudioEngine with its queue kept at the picture's measured delay, padding a little silence or skipping a chunk when the two drift apart, so voices stay in step with the picture."),
+    ]
+
+    static let troubleshooting: [Entry] = [
+        Entry(title: "The picture is black", short: "", long: "The console is probably sending copy-protected video. On a PlayStation, turn HDCP off in Settings › System › HDMI."),
+        Entry(title: "Colours look washed out", short: "", long: "Make sure HDR is off on the console: a capture card shows an HDR signal flat and grey. Then try Contrast or Colour under Picture, or HDR here in the app on an HDR screen."),
+        Entry(title: "Motion looks uneven on an external monitor", short: "", long: "Set the monitor to 120 Hz (or Variable) in System Settings › Displays. At 144 Hz, 60 fps cannot be shown evenly."),
+        Entry(title: "The counter says 60 but the 1% low is low", short: "", long: "Some frames are held longer than others. GTA 6 itself holds a frame for 50 ms about 1.5 times a second on a PS5; that shows here and cannot be fully hidden."),
+        Entry(title: "macOS asks for camera access", short: "", long: "macOS treats a capture card as a camera. Allow Camera for the picture and Microphone for the sound."),
+    ]
+}

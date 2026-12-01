@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import ScreenCaptureKit
+import SwiftUI
 
 /// The window, the menus and the glue between the capture card and the engine.
 @MainActor
@@ -14,6 +15,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private var starting = false
 
     private var hud: HUD!
+    private let drawerModel = DrawerModel()
+    private var sidebar: NSView!
+    private var sidebarWidth: NSLayoutConstraint!
+    private var gameView: NSView!
+    private let maximize = NSButton()
+    private let sidebarButton = NSButton()
+    private var maximizeHide: DispatchWorkItem?
+    /// Game only: sidebar hidden and the window full screen (the maximize button, F). Esc returns.
+    private var gameMode = false
+    private var drawerTimer: Timer?
+    static let sidebarW: CGFloat = 320
+    private var lastStats: Engine.Stats?
     private let message = NSTextField(wrappingLabelWithString: "")
     private var measuring = false
     private var selfTestSeconds = 0
@@ -27,7 +40,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private let defaults = UserDefaults.standard
 
     private enum Key {
-        static let gen = "frameGeneration", upscale = "upscaler", sharpen = "sharpen", sharpenLevel = "sharpenLevel", contrast = "contrastLevel", colour = "colourLevel", hdr = "hdrLevel", fps120 = "fps120", volume = "volume", hud = "hudProtection", muted = "muted", turbo = "turbo", even = "evenPacing", display = "showDisplay", detail = "detailedStats", device = "deviceID"
+        static let gen = "frameGeneration", upscale = "upscaler", sharpen = "sharpen", sharpenLevel = "sharpenLevel", contrast = "contrastLevel", colour = "colourLevel", hdr = "hdrLevel", fps120 = "fps120", volume = "volume", hud = "hudProtection", muted = "muted", turbo = "turbo", even = "evenPacing", display = "showDisplay", detail = "detailedStats", device = "deviceID", hudLow = "hudShowLow", hudCorner = "hudCorner", setupDone = "setupDone"
     }
     private static let noCard = "No capture card found.\n\nPlug in a USB HDMI capture card. It will start by itself."
 
@@ -40,7 +53,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         buildWindow()
         buildMenus()
 
-        defaults.register(defaults: [Key.gen: true, Key.upscale: true, Key.sharpen: true, Key.sharpenLevel: 2, Key.contrast: 0, Key.colour: 0, Key.hdr: 0, Key.fps120: false, Key.volume: 1.0, Key.hud: true, Key.muted: false, Key.turbo: true, Key.even: true, Key.display: true, Key.detail: false])
+        defaults.register(defaults: [Key.gen: true, Key.upscale: true, Key.sharpen: true, Key.sharpenLevel: 2, Key.contrast: 0, Key.colour: 0, Key.hdr: 0, Key.fps120: false, Key.volume: 1.0, Key.hud: true, Key.muted: false, Key.turbo: true, Key.even: true, Key.display: true, Key.detail: false, Key.hudLow: true, Key.hudCorner: 0])
         engine = Engine(layer: layer)
         engine.genOn = defaults.bool(forKey: Key.gen)
         engine.upscaleOn = defaults.bool(forKey: Key.upscale) && !options.has("--no-upscale")
@@ -53,6 +66,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         engine.generator.allowTiles = !options.has("--no-tiles")
         engine.evenPacing = defaults.bool(forKey: Key.even) && options.value("--pacing") != "immediate"
         hud.visible = defaults.bool(forKey: Key.display); hud.detailed = defaults.bool(forKey: Key.detail)
+        hud.showLow = defaults.bool(forKey: Key.hudLow); hud.corner = min(max(defaults.integer(forKey: Key.hudCorner), 0), 3)
+        drawerModel.change = { [weak self] c in self?.drawerChange(c) }
         if let p = options.value("--frames") {
             FileManager.default.createFile(atPath: p, contents: nil)
             engine.frameLog = FileHandle(forWritingAtPath: p)
@@ -104,18 +119,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         // (2560x1440 pixels, which the upscaler fills).
         let scr = NSScreen.main, sc = scr?.backingScaleFactor ?? 2, room = scr?.visibleFrame.size ?? .zero
         let k = floor(min(room.width / (1920 / sc), (room.height - 40) / (1080 / sc)))
-        let size = k >= 1 && 1920 / sc * k >= 1280 ? NSSize(width: 1920 / sc * k, height: 1080 / sc * k) : NSSize(width: 1280, height: 720)
+        var size = k >= 1 && 1920 / sc * k >= 1280 ? NSSize(width: 1920 / sc * k, height: 1080 / sc * k) : NSSize(width: 1280, height: 720)
+        if size.width + Self.sidebarW > room.width { size = NSSize(width: room.width - Self.sidebarW - 40, height: (room.width - Self.sidebarW - 40) * 9 / 16) }
+        let game = size
+        size.width += Self.sidebarW
         let w = NSWindow(contentRect: NSRect(origin: .zero, size: size),
                          styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
-        w.title = "MacFrameGen"
+        w.title = AppInfo.name
         w.collectionBehavior = [.fullScreenPrimary]
         w.backgroundColor = .black
-        w.contentAspectRatio = NSSize(width: 16, height: 9)
+        w.contentMinSize = NSSize(width: 640 + Self.sidebarW, height: 400)
         w.isReleasedWhenClosed = false
         w.center()
-        let v = NSView(frame: NSRect(origin: .zero, size: size))
+        // The window: the game on the left, the settings sidebar on the right.
+        let root = NSView(frame: NSRect(origin: .zero, size: size))
+        root.wantsLayer = true; root.layer?.backgroundColor = NSColor.black.cgColor
+        let v = GameView(frame: NSRect(origin: .zero, size: game))
+        v.onMouse = { [weak self] in self?.mouseMovedOverGame() }
         v.wantsLayer = true; v.layer?.backgroundColor = NSColor.black.cgColor
-        // Keep the picture's shape: a 16:9 picture on a 16:10 screen gets thin black bars in full screen.
+        v.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(v)
+        gameView = v
+        // Keep the picture's shape: a 16:9 picture in a differently shaped area gets thin black bars.
         layer.videoGravity = .resizeAspect; layer.frame = v.bounds
         layer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
         v.layer?.addSublayer(layer)
@@ -126,9 +151,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         message.autoresizingMask = [.width, .minYMargin, .maxYMargin]
         message.isHidden = true
         v.addSubview(message)
-        w.contentView = v
+        w.contentView = root
         window = w
         hud = HUD(in: v)
+
+        let d = NSHostingView(rootView: ControlDrawer(m: drawerModel))
+        d.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(d)
+        sidebarWidth = d.widthAnchor.constraint(equalToConstant: Self.sidebarW)
+        NSLayoutConstraint.activate([
+            v.leadingAnchor.constraint(equalTo: root.leadingAnchor), v.topAnchor.constraint(equalTo: root.topAnchor),
+            v.bottomAnchor.constraint(equalTo: root.bottomAnchor), v.trailingAnchor.constraint(equalTo: d.leadingAnchor),
+            d.trailingAnchor.constraint(equalTo: root.trailingAnchor), d.topAnchor.constraint(equalTo: root.topAnchor),
+            d.bottomAnchor.constraint(equalTo: root.bottomAnchor), sidebarWidth,
+        ])
+        sidebar = d
+
+        // Maximize: game only, full screen. Sits in the game's top-right corner.
+        // Two quiet buttons in the game's top-right corner, shown only while the mouse moves: hide or show the
+        // sidebar, and game only (full screen).
+        for (b, action) in [(sidebarButton, #selector(toggleDrawer)), (maximize, #selector(toggleGameMode))] {
+            b.bezelStyle = .regularSquare; b.isBordered = false
+            b.contentTintColor = NSColor(white: 1, alpha: 0.85)
+            b.wantsLayer = true; b.layer?.backgroundColor = NSColor(white: 0.05, alpha: 0.55).cgColor; b.layer?.cornerRadius = 8
+            b.layer?.borderWidth = 1; b.layer?.borderColor = NSColor(white: 1, alpha: 0.12).cgColor
+            b.alphaValue = 0
+            b.target = self; b.action = action
+            b.translatesAutoresizingMaskIntoConstraints = false
+            v.addSubview(b)
+            NSLayoutConstraint.activate([b.topAnchor.constraint(equalTo: v.topAnchor, constant: 12),
+                                         b.widthAnchor.constraint(equalToConstant: 34), b.heightAnchor.constraint(equalToConstant: 30)])
+        }
+        NSLayoutConstraint.activate([maximize.trailingAnchor.constraint(equalTo: v.trailingAnchor, constant: -12),
+                                     sidebarButton.trailingAnchor.constraint(equalTo: maximize.leadingAnchor, constant: -8)])
+        setMaximizeLook()
+        NotificationCenter.default.addObserver(self, selector: #selector(leftFullScreen), name: NSWindow.didExitFullScreenNotification, object: w)
+        startDrawerTimer()
 
         // Asks the display for 120 Hz where it has it, so a frame handed over is shown within about 8 ms.
         let dl = v.displayLink(target: self, selector: #selector(displayTick(_:)))
@@ -153,6 +211,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     // MARK: Capture device
 
     private func startPreferredDevice() {
+        // First launch: let the person choose (and read the setup steps) instead of guessing.
+        if options.value("--device") == nil, !defaults.bool(forKey: Key.setupDone), defaults.string(forKey: Key.device) == nil {
+            refreshDevices(); drawerModel.needsSetup = true
+            showMessage("Choose your capture device to start.")
+            return
+        }
         let all = CardSource.devices(includeBuiltIn: options.has("--include-built-in"))
         var pick: AVCaptureDevice?
         if let want = options.value("--device")?.lowercased() { pick = all.first { $0.localizedName.lowercased().contains(want) } }
@@ -184,7 +248,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             log("modes offered: " + CardSource.formats(of: device).map { $0.description }.joined(separator: " | "))
             log("processing at \(engine.width)x\(engine.height)\(engine.generator.tiled ? " in 4 tiles" : ""), \(engine.generator.framesBetween + 1)x frame rate")
             if c.summary.contains("COMPRESSED") { log("warning: this device only offers compressed video at its best mode; expect extra delay") }
-            window.contentAspectRatio = NSSize(width: engine.width, height: engine.height)
             showMessage(nil)
             hud.live = true
             updateOutputSize()
@@ -212,9 +275,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     // MARK: Timers
 
     @objc private func statsTick() {
+        refreshDevices()
         guard activeDevice != nil || options.has("--selftest") else { return }
         let s = engine.takeStats()
-        hud.update(s)
+        hud.update(s); lastStats = s
         log(s.line)
         checkSignal(s)
         if options.has("--selftest") { selfTestSeconds += 1; if selfTestSeconds >= Int(options.value("--selftest-seconds") ?? "") ?? 6 { NSApp.terminate(nil) } }
@@ -241,7 +305,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     /// Aims the upscaler at the largest box of the picture's shape that fits the window, in real pixels.
     @objc private func updateOutputSize() {
-        guard let v = window.contentView, engine.height > 0 else { return }
+        guard let v = gameView, engine.height > 0 else { return }
         let sc = window.screen?.backingScaleFactor ?? 2
         let aspect = CGFloat(engine.width) / CGFloat(engine.height)
         let w = min(v.bounds.width, v.bounds.height * aspect)
@@ -271,7 +335,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     private func handleKey(_ key: String, _ mods: NSEvent.ModifierFlags) -> Bool {
         guard mods.intersection([.command, .control, .option]).isEmpty else { return false }
+        if key == "\u{1b}", gameMode { toggleGameMode(); return true }
         switch key {
+        case "\t": toggleDrawer()
         case "g": toggleGen()
         case "u": toggleUpscale()
         case "k": toggleSharpen()
@@ -282,10 +348,123 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         case "-": volumeDown()
         case "=", "+": volumeUp()
         case "s": toggleDisplay()
-        case "f": window.toggleFullScreen(nil)
+        case "f": toggleGameMode()
         default: return false
         }
         return true
+    }
+
+    // MARK: Controls drawer
+
+    /// Tab: hide or show the settings sidebar (the window keeps its size; the game takes the room).
+    @objc private func toggleDrawer() {
+        guard !gameMode else { return }
+        setSidebar(visible: sidebar.isHidden)
+    }
+    private func setSidebar(visible: Bool) {
+        sidebar.isHidden = !visible
+        sidebarWidth.constant = visible ? Self.sidebarW : 0
+        if visible { syncDrawer() }
+        setMaximizeLook()
+    }
+    private func setMaximizeLook() {
+        sidebarButton.image = NSImage(systemSymbolName: "sidebar.right", accessibilityDescription: sidebar.isHidden ? "Show settings" : "Hide settings")
+        sidebarButton.toolTip = sidebar.isHidden ? "Show settings (Tab)" : "Hide settings (Tab)"
+        sidebarButton.isHidden = gameMode
+        maximize.image = NSImage(systemSymbolName: gameMode ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+                                 accessibilityDescription: gameMode ? "Back to the app layout" : "Game only, full screen")
+        maximize.toolTip = gameMode ? "Back to the app layout (Esc)" : "Game only, full screen (F). Esc comes back."
+    }
+    /// The maximize button and F: game only, full screen; again (or Esc) for the app layout.
+    @objc private func toggleGameMode() {
+        gameMode.toggle()
+        setSidebar(visible: !gameMode); setMaximizeLook()
+        if window.styleMask.contains(.fullScreen) != gameMode { window.toggleFullScreen(nil) }
+    }
+    /// Leaving full screen some other way (the green button, the menu) also ends game-only mode.
+    @objc private func leftFullScreen(_ n: Notification) {
+        if gameMode { gameMode = false; setSidebar(visible: true); setMaximizeLook() }
+    }
+    /// The maximize button shows while the mouse moves over the game and fades 2 s after it stops (not while the
+    /// pointer is on the button). In game-only mode the pointer hides with it.
+    private func mouseMovedOverGame() {
+        NSAnimationContext.runAnimationGroup { $0.duration = 0.15; maximize.animator().alphaValue = 1; sidebarButton.animator().alphaValue = 1 }
+        maximizeHide?.cancel()
+        let hide = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            let mouse = self.window.mouseLocationOutsideOfEventStream
+            if [self.maximize, self.sidebarButton].contains(where: { $0.bounds.contains($0.convert(mouse, from: nil)) }) { self.mouseMovedOverGame(); return }
+            NSAnimationContext.runAnimationGroup { $0.duration = 0.4; self.maximize.animator().alphaValue = 0; self.sidebarButton.animator().alphaValue = 0 }
+            if self.gameMode { NSCursor.setHiddenUntilMouseMoves(true) }
+        }
+        maximizeHide = hide
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: hide)
+    }
+
+    /// Live numbers and the cadence strip, 20 times a second while the sidebar shows.
+    private func startDrawerTimer() {
+        drawerTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { if let self, !self.sidebar.isHidden { self.syncDrawer() } }
+        }
+    }
+
+    /// Copies the current state into the drawer: settings from wherever they were last changed, live numbers.
+    private func syncDrawer() {
+        let m = drawerModel
+        if let s = lastStats {
+            m.real = s.real; m.shown = s.shown; m.low1 = s.low1Fps; m.delayMs = s.delayMs; m.genMs = s.generateMs
+        }
+        m.size = engine.width > 0 ? "\(engine.width)×\(engine.height)\(engine.generator.tiled ? " tiled" : "")" : ""
+        m.frameTimes = engine.recentFrameTimes(180)
+        m.ticks = engine.recentCadence().map { DrawerModel.Tick(at: $0.at, real: $0.real) }; m.tickNow = hostNow()
+        m.frameGen = engine.genOn; m.fps120 = engine.generator.framesBetween == 3; m.hudProtection = engine.stillGuardOn
+        m.fastGen = engine.turbo; m.evenPacing = engine.evenPacing; m.upscaler = engine.upscaleOn
+        m.sharpen = level(Key.sharpenLevel, 4); m.contrast = level(Key.contrast, 3); m.colour = level(Key.colour, 3); m.hdr = level(Key.hdr, 3)
+        m.muted = muted; m.volume = volumeLevel
+        m.showCounter = hud.visible; m.showLow = hud.showLow; m.showDetail = hud.detailed; m.corner = hud.corner
+        m.device = activeDevice?.uniqueID ?? ""
+    }
+
+    /// The capture devices for the sidebar and the setup sheet, with their best mode. Once a second, not with every
+    /// sidebar refresh: asking macOS for devices is not free.
+    private func refreshDevices() {
+        let devs = CardSource.devices(includeBuiltIn: options.has("--include-built-in")).map { d -> DrawerModel.Device in
+            let mode = CardSource.bestFormat(for: d).map { "\($0.width)×\($0.height) at \(Int($0.fps.rounded())) fps, \($0.compressed ? "compressed" : "uncompressed")" } ?? "no usable video mode"
+            return DrawerModel.Device(id: d.uniqueID, name: d.localizedName, mode: mode, isCard: d.modelID.contains("UVC"))
+        }
+        if devs != drawerModel.devices { drawerModel.devices = devs }
+    }
+
+    /// A change made in the drawer, carried out the same way as the matching key or menu item.
+    private func drawerChange(_ c: DrawerModel.Change) {
+        switch c {
+        case .frameGen(let b): if engine.genOn != b { toggleGen() }
+        case .fps120(let b): if (engine.generator.framesBetween == 3) != b { toggle120() }
+        case .hudProtection(let b): if engine.stillGuardOn != b { toggleHud() }
+        case .fastGen(let b): if engine.turbo != b { toggleTurbo() }
+        case .evenPacing(let b): if engine.evenPacing != b { togglePacing() }
+        case .upscaler(let b): if engine.upscaleOn != b { toggleUpscale() }
+        case .sharpen(let n): defaults.set(n, forKey: Key.sharpenLevel); applyPicture()
+        case .contrast(let n): defaults.set(n, forKey: Key.contrast); applyPicture()
+        case .colour(let n): defaults.set(n, forKey: Key.colour); applyPicture()
+        case .hdr(let n): defaults.set(n, forKey: Key.hdr); applyPicture()
+        case .muted(let b): if muted != b { toggleSound() }
+        case .volume(let v): defaults.set(v, forKey: Key.volume); defaults.set(false, forKey: Key.muted); applyVolume()
+        case .showCounter(let b): if hud.visible != b { toggleDisplay() }
+        case .showLow(let b): hud.showLow = b; defaults.set(b, forKey: Key.hudLow); if let s = lastStats { hud.update(s) }
+        case .showDetail(let b): if hud.detailed != b { toggleDetail() }
+        case .corner(let n): hud.corner = n; defaults.set(n, forKey: Key.hudCorner)
+        case .finishSetup(let id):
+            defaults.set(true, forKey: Key.setupDone); drawerModel.needsSetup = false
+            if let d = CardSource.devices(includeBuiltIn: options.has("--include-built-in")).first(where: { $0.uniqueID == id }) {
+                defaults.set(d.uniqueID, forKey: Key.device); start(d)
+            }
+        case .device(let id):
+            if let d = CardSource.devices(includeBuiltIn: options.has("--include-built-in")).first(where: { $0.uniqueID == id }), d != activeDevice {
+                defaults.set(d.uniqueID, forKey: Key.device); start(d)
+            }
+        }
+        syncDrawer()
     }
 
     @objc private func toggleGen() { engine.genOn.toggle(); defaults.set(engine.genOn, forKey: Key.gen); hud.say("Frame generation \(engine.genOn ? "on" : "off")") }
@@ -400,6 +579,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         add(appMenu)
 
         let c = NSMenu(title: "Controls")
+        item(c, "Show Settings Sidebar", #selector(toggleDrawer), "\t", target: self)
+        c.addItem(.separator())
         item(c, "Frame Generation", #selector(toggleGen), "g", target: self)
         item(c, "Upscaler", #selector(toggleUpscale), "u", target: self)
         item(c, "Next Sharpening Level", #selector(toggleSharpen), "k", target: self)
@@ -443,7 +624,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
         let w = NSMenu(title: "Window")
         item(w, "Minimize", #selector(NSWindow.performMiniaturize(_:)), "m", bare: false)
-        item(w, "Toggle Full Screen", #selector(NSWindow.toggleFullScreen(_:)), "f")
+        item(w, "Game Only, Full Screen", #selector(toggleGameMode), "f", target: self)
         add(w)
         NSApp.mainMenu = main
         NSApp.windowsMenu = w
@@ -486,4 +667,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         }
         return true
     }
+}
+
+/// The game area. Reports mouse movement so the maximize button can appear only when needed.
+final class GameView: NSView {
+    var onMouse: (() -> Void)?
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self))
+    }
+    override func mouseMoved(with event: NSEvent) { onMouse?() }
+    override func mouseEntered(with event: NSEvent) { onMouse?() }
 }
