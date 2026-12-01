@@ -94,8 +94,10 @@ Plain keys while the window is in front. The same items are in the **Controls** 
 | **G** | Frame generation on or off. The quickest way to see the difference. |
 | **U** | Upscaler on or off. It only does anything when the window is bigger than the picture. |
 | **K** | Sharpening on or off. Works together with the upscaler, so also only when the window is bigger than the picture. |
+| **P** | HUD protection on or off: still parts of the picture (HUD text, crosshair, health bars) are copied from the real frame into generated ones, so they do not smear. |
 | **H** | 120 fps mode on or off: three generated frames per pair instead of one, at 720p. Restarts the picture. |
 | **A** | Sound on or off. |
+| **−** / **=** | Volume down / up, in 10% steps. The level and mute are remembered. |
 | **S** | Show or hide the frame rate. |
 | **F** | Full screen. |
 
@@ -177,8 +179,9 @@ test pattern, no console or card involved). That checks the app copes; it says n
   delay shifts by more than 5 ms (switching modes, for example) the sound catches up and may click once.
 - **A black picture** usually means the console is sending copy-protected video. The app says so after a few
   seconds; the fix is in the console's settings (HDCP off on a PlayStation).
-- **Text and the minimap can smear** for a frame during fast motion. The interpolator treats the HUD like any
-  other part of the picture.
+- **Text and the minimap can smear** for a frame during fast motion: the interpolator treats the HUD like any
+  other part of the picture. HUD protection (P) keeps the still parts sharp. Anything semi-transparent or
+  rotating, such as GTA's minimap map, is not still and is not helped.
 - **The game's own hitches still show.** On the PS5, GTA 6 holds about 1.5 frames a second for 50 ms instead of
   33 ms. The app spreads those evenly, as two 25 ms steps, so the counter dips to 58-59. Filling them properly would
   need frames at 1/3 and 2/3, which the interpolator makes about four times slower than the halfway frame (8 ms

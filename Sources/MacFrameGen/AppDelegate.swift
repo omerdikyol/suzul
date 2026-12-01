@@ -27,7 +27,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private let defaults = UserDefaults.standard
 
     private enum Key {
-        static let gen = "frameGeneration", upscale = "upscaler", sharpen = "sharpen", fps120 = "fps120", turbo = "turbo", even = "evenPacing", display = "showDisplay", detail = "detailedStats", device = "deviceID"
+        static let gen = "frameGeneration", upscale = "upscaler", sharpen = "sharpen", fps120 = "fps120", volume = "volume", hud = "hudProtection", muted = "muted", turbo = "turbo", even = "evenPacing", display = "showDisplay", detail = "detailedStats", device = "deviceID"
     }
     private static let noCard = "No capture card found.\n\nPlug in a USB HDMI capture card. It will start by itself."
 
@@ -40,12 +40,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         buildWindow()
         buildMenus()
 
-        defaults.register(defaults: [Key.gen: true, Key.upscale: true, Key.sharpen: true, Key.fps120: false, Key.turbo: true, Key.even: true, Key.display: true, Key.detail: false])
+        defaults.register(defaults: [Key.gen: true, Key.upscale: true, Key.sharpen: true, Key.fps120: false, Key.volume: 1.0, Key.hud: true, Key.muted: false, Key.turbo: true, Key.even: true, Key.display: true, Key.detail: false])
         engine = Engine(layer: layer)
         engine.genOn = defaults.bool(forKey: Key.gen)
         engine.upscaleOn = defaults.bool(forKey: Key.upscale) && !options.has("--no-upscale")
         engine.turbo = defaults.bool(forKey: Key.turbo) && !options.has("--no-turbo")
         engine.sharpenOn = defaults.bool(forKey: Key.sharpen)
+        engine.stillGuardOn = defaults.bool(forKey: Key.hud)
         engine.generator.framesBetween = defaults.bool(forKey: Key.fps120) || options.has("--120fps") ? 3 : 1
         engine.generator.allowTiles = !options.has("--no-tiles")
         engine.evenPacing = defaults.bool(forKey: Key.even) && options.value("--pacing") != "immediate"
@@ -176,6 +177,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 return
             }
             card = c; activeDevice = device
+            applyVolume()
             log("capture device: " + c.summary)
             log("modes offered: " + CardSource.formats(of: device).map { $0.description }.joined(separator: " | "))
             log("processing at \(engine.width)x\(engine.height)\(engine.generator.tiled ? " in 4 tiles" : ""), \(engine.generator.framesBetween + 1)x frame rate")
@@ -272,7 +274,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         case "u": toggleUpscale()
         case "k": toggleSharpen()
         case "h": toggle120()
+        case "p": toggleHud()
         case "a": toggleSound()
+        case "-": volumeDown()
+        case "=", "+": volumeUp()
         case "s": toggleDisplay()
         case "f": window.toggleFullScreen(nil)
         default: return false
@@ -282,6 +287,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     @objc private func toggleGen() { engine.genOn.toggle(); defaults.set(engine.genOn, forKey: Key.gen); hud.say("Frame generation \(engine.genOn ? "on" : "off")") }
     @objc private func toggleUpscale() { engine.upscaleOn.toggle(); defaults.set(engine.upscaleOn, forKey: Key.upscale); hud.say("Upscaler \(engine.upscaleOn ? "on" : "off")") }
+    @objc private func toggleHud() { engine.stillGuardOn.toggle(); defaults.set(engine.stillGuardOn, forKey: Key.hud); hud.say("HUD protection \(engine.stillGuardOn ? "on" : "off")") }
     @objc private func toggleSharpen() { engine.sharpenOn.toggle(); defaults.set(engine.sharpenOn, forKey: Key.sharpen); hud.say("Sharpening \(engine.sharpenOn ? "on" : "off")") }
     /// 120 fps generates three frames per pair, which only fits in time at 720p here, so it restarts the source.
     @objc private func toggle120() {
@@ -297,12 +303,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         if !hud.visible { hud.say("Display hidden (S to show)") }
     }
     @objc private func toggleDetail() { hud.detailed.toggle(); defaults.set(hud.detailed, forKey: Key.detail) }
-    @objc private func toggleSound() {
+    // Sound: a level (0-100%, 10% steps) and mute, both remembered. Changing the level unmutes.
+    private var volumeLevel: Double { defaults.double(forKey: Key.volume) }
+    private var muted: Bool { defaults.bool(forKey: Key.muted) }
+    private func applyVolume() {
         guard let a = card?.audioOut else { return }
-        a.volume = a.volume > 0 ? 0 : 1
-        log("sound \(a.volume > 0 ? "on" : "off")")
-        hud.say("Sound \(a.volume > 0 ? "on" : "off")")
+        a.volume = muted ? 0 : Float(volumeLevel)
+        log("sound volume \(Int((a.volume * 100).rounded()))%\(muted ? " (muted)" : "")")
     }
+    @objc private func toggleSound() {
+        defaults.set(!muted, forKey: Key.muted); applyVolume()
+        log("sound \(muted ? "off" : "on")")
+        hud.say(muted ? "Sound off" : "Sound on, \(Int((volumeLevel * 100).rounded()))%")
+    }
+    private func stepVolume(_ d: Double) {
+        let v = min(1, max(0, ((volumeLevel + d) * 10).rounded() / 10))
+        defaults.set(v, forKey: Key.volume); defaults.set(false, forKey: Key.muted); applyVolume()
+        hud.say("Volume \(Int((v * 100).rounded()))%")
+    }
+    @objc private func volumeUp() { stepVolume(0.1) }
+    @objc private func volumeDown() { stepVolume(-0.1) }
 
     /// Times what really reaches the screen for 10 seconds, then shows and logs the result.
     @objc private func measure() {
@@ -357,7 +377,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         item(c, "Upscaler", #selector(toggleUpscale), "u", target: self)
         item(c, "Sharpening", #selector(toggleSharpen), "k", target: self)
         item(c, "120 fps (720p)", #selector(toggle120), "h", target: self)
+        item(c, "HUD Protection", #selector(toggleHud), "p", target: self)
         item(c, "Sound", #selector(toggleSound), "a", target: self)
+        item(c, "Volume Up", #selector(volumeUp), "=", target: self)
+        item(c, "Volume Down", #selector(volumeDown), "-", target: self)
         c.addItem(.separator())
         item(c, "Show Frame Rate", #selector(toggleDisplay), "s", target: self)
         add(c)
@@ -402,13 +425,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         case #selector(toggleGen): item.state = engine.genOn ? .on : .off
         case #selector(toggleUpscale): item.state = engine.upscaleOn ? .on : .off
         case #selector(toggleSharpen): item.state = engine.sharpenOn ? .on : .off
+        case #selector(toggleHud): item.state = engine.stillGuardOn ? .on : .off
         case #selector(toggle120): item.state = engine.generator.framesBetween == 3 ? .on : .off
         case #selector(toggleTurbo): item.state = engine.turbo ? .on : .off
         case #selector(togglePacing): item.state = engine.evenPacing ? .on : .off
         case #selector(toggleDisplay): item.state = hud.visible ? .on : .off
         case #selector(toggleDetail): item.state = hud.detailed ? .on : .off
         case #selector(toggleSound):
-            item.state = (card?.audioOut?.volume ?? 0) > 0 ? .on : .off
+            item.state = card?.audioOut != nil && !muted ? .on : .off
             return card?.audioOut != nil
         case #selector(measure): return !measuring
         default: break

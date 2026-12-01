@@ -21,6 +21,8 @@ final class Engine {
     /// Sharpen while upscaling. Measured need: on a 2560x1440 monitor, 1080p stretched to full screen looked soft
     /// next to the same picture shown 1:1. Only acts when the upscaler does.
     var sharpenOn = true
+    /// Copy still parts of the picture (the HUD) from the real frame into generated ones. See StillGuard.
+    var stillGuardOn = true
     /// "Even" pacing shows every real frame a fixed delay after it was captured and puts the generated frame
     /// exactly halfway before it, so spacing follows the source and not how long generation took. With it off,
     /// the generated frame is shown the moment it is ready: slightly less delay, uneven spacing.
@@ -161,8 +163,10 @@ final class Engine {
         var mids: [CVPixelBuffer] = []
         if genOn, let p = prev, gap < 0.12, gap > 0.022,
            let r = generator.interpolate(previous: p, at: prevArrive, current: cur, at: now) {
-            lock.lock(); interpMs.append(r.seconds * 1000); if r.frames.isEmpty { nFail += 1 }; lock.unlock()
             mids = r.frames
+            let t0 = hostNow()
+            if stillGuardOn, !mids.isEmpty { StillGuard.apply(prev: p, cur: cur, to: mids) }
+            lock.lock(); interpMs.append((r.seconds + hostNow() - t0) * 1000); if r.frames.isEmpty { nFail += 1 }; lock.unlock()
         }
         prev = cur; prevArrive = now; prevCap = cap
         tagBT709(cur); mids.forEach(tagBT709)
