@@ -46,7 +46,7 @@ final class Engine {
 
     // Statistics for the current second, guarded by `lock`.
     private let lock = NSLock()
-    private var nReal = 0, nGen = 0, nShown = 0, nFail = 0, nLateGen = 0, nUpFail = 0, nArrived = 0
+    private var nReal = 0, nGen = 0, nShown = 0, nFail = 0, nLateGen = 0, nUpFail = 0, nArrived = 0, nCut = 0
     private var brightness = 0.0
     private var interpMs: [Double] = [], delayMs: [Double] = [], showGaps: [Double] = [], upMs: [Double] = [], arriveMs: [Double] = []
     private var lastShown = 0.0
@@ -156,12 +156,15 @@ final class Engine {
         let bright = nRealTotal % 15 == 0 ? Engine.meanBrightness(pb) : -1
         nRealTotal += 1
         lock.lock(); nReal += 1; arriveMs.append((now - cap) * 1000); if bright >= 0 { brightness = bright }; lock.unlock()
-        record("A,R,%.4f,%.4f,%.2f\n", now, cap, diff)
+        let hd = frameLog != nil && prev != nil ? RepeatDetector.histogramDistance(prev!, pb) : 0   // per-frame CSV only
+        record("A,R,%.4f,%.4f,%.2f,%.3f\n", now, cap, diff, hd)
 
         // Generate the in-between frames (one, or three for 120 fps), unless the source is already faster than about
         // 45 fps (gap under 22 ms, nothing to add) or there was a long pause (gap over 120 ms, the frames are unrelated).
         var mids: [CVPixelBuffer] = []
-        if genOn, let p = prev, gap < 0.12, gap > 0.022,
+        let cut = prev.map { RepeatDetector.isCut($0, cur, diff: diff) } ?? false
+        if cut { lock.lock(); nCut += 1; lock.unlock() }
+        if genOn, !cut, let p = prev, gap < 0.12, gap > 0.022,
            let r = generator.interpolate(previous: p, at: prevArrive, current: cur, at: now) {
             mids = r.frames
             let t0 = hostNow()
@@ -303,15 +306,15 @@ final class Engine {
             return (v.map { ($0 - m) * ($0 - m) }.reduce(0, +) / Double(v.count)).squareRoot()
         }
         let up = upscaleOn ? (upMs.isEmpty ? "upscale idle" : String(format: "upscale %.1f ms%@", med(upMs), nUpFail > 0 ? " (FAILED \(nUpFail))" : "")) : "upscale off"
-        let s = String(format: "%dx%d  real %d  gen %d%@  shown %d fps  spacing +/-%.1f ms  gaps>25ms %d  late %d  arrive %.0f ms  gen %.0f ms  %@  delay %.0f ms  %@  FG %@%@",
+        let s = String(format: "%dx%d  real %d  gen %d%@  shown %d fps  spacing +/-%.1f ms  gaps>25ms %d  late %d  cuts %d  arrive %.0f ms  gen %.0f ms  %@  delay %.0f ms  %@  FG %@%@",
                        width, height, nReal, nGen, nFail > 0 ? " (FAILED \(nFail))" : "", nShown, sd(showGaps), showGaps.filter { $0 > 25 }.count,
-                       nLateGen, med(arriveMs), med(interpMs), up, med(delayMs), evenPacing ? "even" : "immediate", genOn ? "on" : "OFF", turbo ? "  turbo" : "")
+                       nLateGen, nCut, med(arriveMs), med(interpMs), up, med(delayMs), evenPacing ? "even" : "immediate", genOn ? "on" : "OFF", turbo ? "  turbo" : "")
         if let h = frameLog, !logBuf.isEmpty, let d = logBuf.data(using: .utf8) { h.write(d) }
         logBuf = ""
         let out = Stats(real: nReal, generated: nGen, shown: nShown, longGaps: showGaps.filter { $0 > 25 }.count, late: nLateGen,
                         arrived: nArrived, brightness: brightness,
                         delayMs: med(delayMs), generateMs: med(interpMs), upscaleMs: upscaleOn ? med(upMs) : 0, arriveMs: med(arriveMs), line: s)
-        nReal = 0; nGen = 0; nShown = 0; nFail = 0; nLateGen = 0; nUpFail = 0; nArrived = 0
+        nReal = 0; nGen = 0; nShown = 0; nFail = 0; nLateGen = 0; nUpFail = 0; nArrived = 0; nCut = 0
         interpMs.removeAll(); delayMs.removeAll(); showGaps.removeAll(); upMs.removeAll(); arriveMs.removeAll()
         return out
     }

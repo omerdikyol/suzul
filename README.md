@@ -139,7 +139,9 @@ Nothing here is needed to play. It is for diagnosing problems and for experiment
    scene), the app looks for the low-high-low-high rhythm of a 30 fps game instead.
 3. **Generate.** Apple's `VTLowLatencyFrameInterpolation` makes the frame halfway between the last two real ones
    (or the frames at 1/4, 1/2 and 3/4 in 120 fps mode). Where the interpolator refuses 1080p, the frame is cut into
-   four overlapping tiles that are generated one after another and pasted back together.
+   four overlapping tiles that are generated one after another and pasted back together. At a cut to another
+   shot (the picture and its brightness histogram both change at once) nothing is generated, so there is no
+   blend of two unrelated pictures.
 4. **Upscale.** Brightness is lightly sharpened, then MetalFX scales the frames to the window's real pixel size.
 5. **Pace.** The generated frame (or three) and then the real frame are handed to the display evenly spaced,
    on a fixed delay after capture, so motion is even no matter how long generation took.

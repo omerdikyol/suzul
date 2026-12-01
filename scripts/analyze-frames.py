@@ -3,7 +3,8 @@
 Usage: analyze-frames.py frames.csv
 Rows: S,kind,t_shown,t_due,t_captured   frame handed to the display (kind R = real, G = generated)
       O,,t_onscreen,0,0                 window seen changing on screen (only while Measure is running)
-      A,R|D,t_arrived,t_captured,score  frame arrived from the card (D = skipped as a repeat)"""
+      A,R|D,t_arrived,t_captured,score[,hist]  frame arrived from the card (D = skipped as a repeat; hist =
+                                             brightness histogram distance to the previous real frame, R only)"""
 import sys, statistics as st
 def stats(name, ts, skip=1.0):
     ts = sorted(ts)
