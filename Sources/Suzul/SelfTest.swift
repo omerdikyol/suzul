@@ -6,15 +6,15 @@ extension Engine {
     /// Self-test source: a 30 fps picture inside a 60 Hz stream (each frame sent twice, as a console does),
     /// fed through the same entry point a capture card uses. Needs no card and no permission.
     ///
-    /// With `file`, real footage is used: 24 frames from a video recorded off a 30 fps game at 60 fps (every
+    /// With `file`, real footage is used: `frameCount` frames (default 24) from a video recorded off a 30 fps game at 60 fps (every
     /// other frame, starting ten seconds in). Otherwise a moving checkerboard.
     /// `fps` is the game's frame rate inside the 60 Hz stream: 30 sends every frame twice, 60 sends each once,
     /// 40 alternates. `width` x `height` is the size of the stream.
-    func startSelfTest(file: String? = nil, fps: Double = 30, width w: Int = FrameGenerator.maxWidth, height h: Int = FrameGenerator.maxHeight) throws {
+    func startSelfTest(file: String? = nil, frameCount: Int = 24, fps: Double = 30, width w: Int = FrameGenerator.maxWidth, height h: Int = FrameGenerator.maxHeight) throws {
         stop()
         try configure(width: w, height: h)
         var frames: [CVPixelBuffer] = []
-        if let file { frames = footage(file) }
+        if let file { frames = footage(file, count: frameCount) }
         if frames.isEmpty {
             for k in 0..<12 {
                 guard let b = generator.newSourceBuffer() else { continue }
@@ -36,7 +36,7 @@ extension Engine {
         t.resume(); synthTimer = t
     }
 
-    private func footage(_ file: String) -> [CVPixelBuffer] {
+    private func footage(_ file: String, count: Int) -> [CVPixelBuffer] {
         let asset = AVURLAsset(url: URL(fileURLWithPath: file))
         let sem = DispatchSemaphore(value: 0)
         var track: AVAssetTrack?
@@ -49,7 +49,7 @@ extension Engine {
         reader.add(out)
         guard reader.startReading() else { return [] }
         var frames: [CVPixelBuffer] = [], i = 0
-        while frames.count < 24, let sb = out.copyNextSampleBuffer() {
+        while frames.count < count, let sb = out.copyNextSampleBuffer() {
             if i >= 600, i % 2 == 0, let pb = CMSampleBufferGetImageBuffer(sb), let c = generator.copy(pb) { frames.append(c) }
             i += 1
         }

@@ -35,7 +35,7 @@ hardware beyond a capture card, nothing to install besides the app.
 
 ## Install
 
-**[Download Suzul 0.1.0](https://github.com/omerdikyol/suzul/releases/download/v0.1.0/Suzul-0.1.0.dmg)** (signed and
+**[Download Suzul 0.1.1](https://github.com/omerdikyol/suzul/releases/download/v0.1.1/Suzul-0.1.1.dmg)** (signed and
 notarized), open it and drag Suzul to Applications. The first time you open it, macOS asks for Camera access (that
 is how it sees a capture card) and Microphone access (the game's sound): allow both.
 

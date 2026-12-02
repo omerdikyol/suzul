@@ -88,10 +88,14 @@ final class Engine {
         try configure(width: max(64, Int(Double(f.width) * k) / 2 * 2), height: max(64, Int(Double(f.height) * k) / 2 * 2))
         try c.start(device: device, format: f, width: width, height: height, queue: captureQueue, engine: self)
         card = c
+        // A controller in hand is not input macOS sees, so keep the screen and Mac awake while a card is shown.
+        awake = ProcessInfo.processInfo.beginActivity(options: [.idleDisplaySleepDisabled, .idleSystemSleepDisabled, .userInitiated],
+                                                      reason: "Showing a game from a capture card")
     }
 
     func stop() {
         card?.stop(); card = nil
+        if let a = awake { ProcessInfo.processInfo.endActivity(a); awake = nil }
         synthTimer?.cancel(); synthTimer = nil
     }
 
@@ -105,6 +109,7 @@ final class Engine {
     }
 
     var synthTimer: DispatchSourceTimer?
+    private var awake: NSObjectProtocol?
 
     // MARK: Input
 

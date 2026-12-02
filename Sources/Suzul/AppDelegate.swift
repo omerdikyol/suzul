@@ -61,7 +61,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         }
         defaults.register(defaults: [Key.gen: true, Key.upscale: true, Key.sharpen: true, Key.sharpenLevel: 2, Key.contrast: 0, Key.colour: 0, Key.hdr: 0, Key.fps120: false, Key.volume: 1.0, Key.hud: true, Key.muted: false, Key.turbo: true, Key.even: true, Key.display: true, Key.detail: false, Key.hudLow: true, Key.hudCorner: 0])
         engine = Engine(layer: layer)
-        engine.genOn = defaults.bool(forKey: Key.gen)
+        engine.genOn = defaults.bool(forKey: Key.gen) && !options.has("--no-gen")
         engine.upscaleOn = defaults.bool(forKey: Key.upscale) && !options.has("--no-upscale")
         engine.turbo = defaults.bool(forKey: Key.turbo) && !options.has("--no-turbo")
         // Sharpening used to be on/off: keep "off" from older versions.
@@ -324,7 +324,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let fps = Double(options.value("--selftest-fps") ?? "") ?? 30
         let size = (options.value("--selftest-size") ?? "1920x1080").split(separator: "x").compactMap { Int($0) }
         let (w, h) = size.count == 2 ? (size[0], size[1]) : (1920, 1080)
-        do { try engine.startSelfTest(file: options.value("--selftest-file"), fps: fps, width: w, height: h) } catch { fail("self-test: \(error.localizedDescription)"); return }
+        do { try engine.startSelfTest(file: options.value("--selftest-file"), frameCount: Int(options.value("--selftest-frames") ?? "") ?? 24, fps: fps, width: w, height: h) } catch { fail("self-test: \(error.localizedDescription)"); return }
         engine.setOutputPixels(3024, 1702)      // a 14-inch MacBook Pro's full-screen 16:9 box
         hud.live = true
         log("self-test: \(Int(fps)) fps in a 60 Hz stream at \(engine.width)x\(engine.height), upscaling to 3024x1702")
@@ -528,7 +528,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private var muted: Bool { defaults.bool(forKey: Key.muted) }
     private func applyVolume() {
         guard let a = card?.audioOut else { return }
-        a.volume = muted ? 0 : Float(volumeLevel)
+        a.volume = muted || options.has("--mute") ? 0 : Float(volumeLevel)
         log("sound volume \(Int((a.volume * 100).rounded()))%\(muted ? " (muted)" : "")")
     }
     @objc private func toggleSound() {

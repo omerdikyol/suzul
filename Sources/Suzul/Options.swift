@@ -10,10 +10,13 @@ struct Options {
       --include-built-in      also offer the Mac's own camera (to try the app without a capture card)
       --selftest              run the pipeline on a synthetic 30 fps picture for 6 s, print timings, quit
       --selftest-file <path>  use real footage for the self-test (a 60 fps recording of a 30 fps game)
+      --selftest-frames <n>   how many of the footage's frames to loop (default 24; each 1080p frame takes 3 MB)
       --selftest-fps <n>      game frame rate inside the 60 Hz test stream: 30 (default), 60, 40, 20
       --selftest-size <WxH>   size of the test stream (default 1920x1080)
       --selftest-seconds <n>  how long the self-test runs (default 6)
       --selftest-stress       restart the pipeline twice a second during the self-test
+      --no-gen                start with frame generation off (not saved; for side-by-side comparisons)
+      --mute                  no sound from this window (not saved)
       --no-upscale            start with the upscaler off
       --no-turbo              start with fast generation off (saves one CPU core, generation takes twice as long)
       --120fps                generate three frames per pair (30 -> 120 fps), at 720p; the H key switches it
