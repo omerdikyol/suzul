@@ -95,15 +95,9 @@ final class CardSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         // macOS does not always link the two, so fall back to matching by name or by USB vendor and product ID
         // (seen on a real card: video ID ending "345f2131", audio model ID containing "345F:2131").
         audioOut = nil
-        let vid = device.uniqueID.lowercased()
-        let usb = vid.count >= 8 ? String(vid.suffix(8)) : ""
         let audioDev = device.linkedDevices.first { $0.hasMediaType(.audio) }
             ?? AVCaptureDevice.DiscoverySession(deviceTypes: [.external, .microphone], mediaType: .audio, position: .unspecified).devices
-                .filter { !$0.modelID.hasPrefix("iPhone") && !$0.uniqueID.contains("BuiltIn") }
-                .first { a in
-                    a.uniqueID.contains(device.localizedName) || a.localizedName.contains(device.localizedName)
-                        || (usb.count == 8 && a.modelID.lowercased().replacingOccurrences(of: ":", with: "").contains(usb))
-                }
+                .first { Self.isSound($0, of: device) }
         if let a = audioDev, let ai = try? AVCaptureDeviceInput(device: a), session.canAddInput(ai) {
             session.addInput(ai)
             let da = DelayedAudio(session: session) { [weak engine] in engine?.pictureDelay ?? 0 }
@@ -113,6 +107,15 @@ final class CardSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         } else { summary += "; no sound device found for it" }
         session.commitConfiguration()
         session.startRunning()
+    }
+
+    /// Whether an audio input is the sound side of a capture card.
+    static func isSound(_ a: AVCaptureDevice, of device: AVCaptureDevice) -> Bool {
+        guard a.hasMediaType(.audio), !a.modelID.hasPrefix("iPhone"), !a.uniqueID.contains("BuiltIn") else { return false }
+        let vid = device.uniqueID.lowercased()
+        let usb = vid.count >= 8 ? String(vid.suffix(8)) : ""
+        return a.uniqueID.contains(device.localizedName) || a.localizedName.contains(device.localizedName)
+            || (usb.count == 8 && a.modelID.lowercased().replacingOccurrences(of: ":", with: "").contains(usb))
     }
 
     func stop() { if session.isRunning { session.stopRunning() }; audioOut?.stop() }

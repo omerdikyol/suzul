@@ -280,7 +280,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         log("restarting \(d.localizedName)")
         start(d)
     }
-    @objc private func deviceConnected(_ n: Notification) { if activeDevice == nil { startPreferredDevice() } }
+    @objc private func deviceConnected(_ n: Notification) {
+        if activeDevice == nil { startPreferredDevice(); return }
+        // A replugged card's sound often appears a moment after its picture, after capture has already started
+        // without it: restart once the sound arrives.
+        if let a = n.object as? AVCaptureDevice, let d = activeDevice, card?.audioOut == nil, CardSource.isSound(a, of: d) {
+            log("sound device appeared: \(a.localizedName)")
+            restartDevice()
+        }
+    }
     @objc private func deviceDisconnected(_ n: Notification) {
         guard let d = n.object as? AVCaptureDevice, d == activeDevice else { return }
         engine.stop(); activeDevice = nil; card = nil; hud.live = false
