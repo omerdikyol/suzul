@@ -39,6 +39,9 @@ hardware beyond a capture card, nothing to install besides the app.
 notarized), open it and drag Suzul to Applications. The first time you open it, macOS asks for Camera access (that
 is how it sees a capture card) and Microphone access (the game's sound): allow both.
 
+Suzul asks GitHub once a day whether a newer version is out and, if so, shows a Download button at the top of the
+sidebar (Suzul › Check for Updates… does it now; Advanced › Check for updates turns it off). Nothing installs by itself.
+
 Or build it from source; `scripts/build-app.sh` offers to install Xcode's Command Line Tools if they are missing:
 
 ```bash
@@ -51,6 +54,7 @@ scripts/build-app.sh --install
 1. **Console:** set video output to 1080p at 60 Hz with HDR off. On a PlayStation also turn HDCP off
    (Settings › System › HDMI), or the picture stays black.
 2. **Cables:** console HDMI out → capture card → the card's USB plug into a USB 3 port.
+   Under Source, Suzul shows how the card is connected; on USB 2 it can only send 720p at 60 fps, and Suzul warns.
 3. **Open Suzul** and pick your capture card in the setup window. It remembers it.
 
 ## Using it

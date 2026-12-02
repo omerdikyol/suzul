@@ -40,7 +40,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private let defaults = UserDefaults.standard
 
     private enum Key {
-        static let gen = "frameGeneration", upscale = "upscaler", sharpen = "sharpen", sharpenLevel = "sharpenLevel", contrast = "contrastLevel", colour = "colourLevel", hdr = "hdrLevel", fps120 = "fps120", volume = "volume", hud = "hudProtection", muted = "muted", turbo = "turbo", even = "evenPacing", display = "showDisplay", detail = "detailedStats", device = "deviceID", hudLow = "hudShowLow", hudCorner = "hudCorner", setupDone = "setupDone", onboarding = "showOnboarding"
+        static let gen = "frameGeneration", upscale = "upscaler", sharpen = "sharpen", sharpenLevel = "sharpenLevel", contrast = "contrastLevel", colour = "colourLevel", hdr = "hdrLevel", fps120 = "fps120", volume = "volume", hud = "hudProtection", muted = "muted", turbo = "turbo", even = "evenPacing", display = "showDisplay", detail = "detailedStats", device = "deviceID", hudLow = "hudShowLow", hudCorner = "hudCorner", setupDone = "setupDone", onboarding = "showOnboarding", autoUpdate = "checkForUpdates", lastUpdateCheck = "lastUpdateCheck", knownUpdate = "knownUpdate"
         static let all = [gen, upscale, sharpen, sharpenLevel, contrast, colour, hdr, fps120, volume, hud, muted, turbo, even, display, detail, device, hudLow, hudCorner, setupDone]
     }
     private static let noCard = "No capture card found.\n\nPlug in a USB HDMI capture card. It will start by itself."
@@ -59,7 +59,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             for k in Key.all where defaults.object(forKey: k) == nil { if let v = old.object(forKey: k) { defaults.set(v, forKey: k) } }
             defaults.set(true, forKey: "importedOldSettings")
         }
-        defaults.register(defaults: [Key.gen: true, Key.upscale: true, Key.sharpen: true, Key.sharpenLevel: 2, Key.contrast: 0, Key.colour: 0, Key.hdr: 0, Key.fps120: false, Key.volume: 1.0, Key.hud: true, Key.muted: false, Key.turbo: true, Key.even: true, Key.display: true, Key.detail: false, Key.hudLow: true, Key.hudCorner: 0])
+        defaults.register(defaults: [Key.gen: true, Key.upscale: true, Key.sharpen: true, Key.sharpenLevel: 2, Key.contrast: 0, Key.colour: 0, Key.hdr: 0, Key.fps120: false, Key.volume: 1.0, Key.hud: true, Key.muted: false, Key.turbo: true, Key.even: true, Key.display: true, Key.detail: false, Key.hudLow: true, Key.hudCorner: 0, Key.autoUpdate: true])
         engine = Engine(layer: layer)
         engine.genOn = defaults.bool(forKey: Key.gen) && !options.has("--no-gen")
         engine.upscaleOn = defaults.bool(forKey: Key.upscale) && !options.has("--no-upscale")
@@ -99,6 +99,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         nc.addObserver(self, selector: #selector(restartDevice), name: AVCaptureSession.runtimeErrorNotification, object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(restartDevice), name: NSWorkspace.didWakeNotification, object: nil)
         startPreferredDevice()
+        restoreKnownUpdate()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in self?.checkForUpdate(manual: false) }
     }
 
     func applicationWillTerminate(_ n: Notification) { engine?.stop() }
@@ -256,8 +258,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             log("modes offered: " + CardSource.formats(of: device).map { $0.description }.joined(separator: " | "))
             log("processing at \(engine.width)x\(engine.height)\(engine.generator.tiled ? " in 4 tiles" : ""), \(engine.generator.framesBetween + 1)x frame rate")
             if c.summary.contains("COMPRESSED") { log("warning: this device only offers compressed video at its best mode; expect extra delay") }
+            let link = UsbLink.of(uniqueID: device.uniqueID)
+            if let link { log("connection: " + link.summary) }
             showMessage(nil)
             hud.live = true
+            if let link, link.isSlow, device.modelID.contains("UVC") {
+                log("warning: connected at USB 2 speed")
+                hud.say("Card on USB 2: 720p only. See Source in the sidebar.", seconds: 8)
+            }
             updateOutputSize()
         }
     }
@@ -423,6 +431,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private func syncDrawer() {
         let m = drawerModel
         m.showOnboarding = defaults.object(forKey: Key.onboarding) as? Bool ?? true
+        m.autoUpdate = defaults.bool(forKey: Key.autoUpdate)
         if let s = lastStats {
             m.real = s.real; m.shown = s.shown; m.low1 = s.low1Fps; m.delayMs = s.delayMs; m.genMs = s.generateMs
         }
@@ -442,7 +451,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private func refreshDevices() {
         let devs = CardSource.devices(includeBuiltIn: options.has("--include-built-in")).map { d -> DrawerModel.Device in
             let mode = CardSource.bestFormat(for: d).map { "\($0.width)×\($0.height) at \(Int($0.fps.rounded())) fps, \($0.compressed ? "compressed" : "uncompressed")" } ?? "no usable video mode"
-            return DrawerModel.Device(id: d.uniqueID, name: d.localizedName, mode: mode, isCard: d.modelID.contains("UVC"))
+            return DrawerModel.Device(id: d.uniqueID, name: d.localizedName, mode: mode, isCard: d.modelID.contains("UVC"),
+                                      link: UsbLink.of(uniqueID: d.uniqueID))
         }
         if devs != drawerModel.devices { drawerModel.devices = devs }
     }
@@ -473,6 +483,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             }
         case .showOnboarding(let b):
             defaults.set(b, forKey: Key.onboarding)
+        case .autoUpdate(let b):
+            defaults.set(b, forKey: Key.autoUpdate)
+            if b { checkForUpdate(manual: false) }
+        case .checkUpdate:
+            checkForUpdate(manual: true)
+        case .download(let url):
+            NSWorkspace.shared.open(url)
         case .device(let id):
             if let d = CardSource.devices(includeBuiltIn: options.has("--include-built-in")).first(where: { $0.uniqueID == id }), d != activeDevice {
                 defaults.set(d.uniqueID, forKey: Key.device); start(d)
@@ -576,6 +593,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     // MARK: Menus
 
+    // MARK: Updates
+
+    @objc private func checkForUpdateMenu() { checkForUpdate(manual: true) }
+
+    /// A release found by an earlier check (checks run once a day), shown again until this app is that new.
+    private func restoreKnownUpdate() {
+        guard let d = defaults.dictionary(forKey: Key.knownUpdate) as? [String: String], let v = d["version"],
+              let u = d["download"].flatMap(URL.init(string:)), let current = Updater.current, Updater.isNewer(v, than: current)
+        else { defaults.removeObject(forKey: Key.knownUpdate); return }
+        drawerModel.update = Updater.Release(version: v, download: u)
+        drawerModel.updateStatus = "\(v) available"
+    }
+
+    /// Asks GitHub for the latest release. Automatic checks run at most once a day and stay quiet unless there is
+    /// something new; a check asked for by hand always says what it found.
+    private func checkForUpdate(manual: Bool) {
+        if !manual {
+            guard defaults.bool(forKey: Key.autoUpdate), Updater.current != nil else { return }
+            let last = defaults.double(forKey: Key.lastUpdateCheck)
+            guard Date().timeIntervalSince1970 - last > 86_400 else { return }
+        }
+        drawerModel.updateStatus = "Checking…"
+        Task {
+            do {
+                let r = try await Updater.latest()
+                defaults.set(Date().timeIntervalSince1970, forKey: Key.lastUpdateCheck)
+                let current = Updater.current ?? "0"
+                if Updater.isNewer(r.version, than: current) {
+                    drawerModel.update = r
+                    defaults.set(["version": r.version, "download": r.download.absoluteString], forKey: Key.knownUpdate)
+                    drawerModel.updateStatus = "\(r.version) available"
+                    log("update: \(r.version) is available (this is \(current))")
+                    if manual { setSidebar(visible: true); hud.say("Suzul \(r.version) is out: Download is at the top of the sidebar.", seconds: 4) }
+                } else {
+                    drawerModel.update = nil; defaults.removeObject(forKey: Key.knownUpdate)
+                    drawerModel.updateStatus = "Up to date (\(current))"
+                    if manual { hud.say("Suzul \(current) is the latest version.") }
+                }
+            } catch {
+                drawerModel.updateStatus = "Could not reach GitHub"
+                log("update check failed: \(error.localizedDescription)")
+                if manual { hud.say("Could not check for updates: GitHub did not answer.") }
+            }
+        }
+    }
+
     private func buildMenus() {
         let main = NSMenu()
         func add(_ m: NSMenu) { let i = NSMenuItem(); i.submenu = m; main.addItem(i) }
@@ -587,6 +650,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         }
         let appMenu = NSMenu()
         item(appMenu, "About \(AppInfo.name)", #selector(NSApplication.orderFrontStandardAboutPanel(_:)), "", bare: false)
+        item(appMenu, "Check for Updates…", #selector(checkForUpdateMenu), "", bare: false, target: self)
         appMenu.addItem(.separator())
         item(appMenu, "Hide \(AppInfo.name)", #selector(NSApplication.hide(_:)), "h", bare: false)
         item(appMenu, "Quit \(AppInfo.name)", #selector(NSApplication.terminate(_:)), "q", bare: false)

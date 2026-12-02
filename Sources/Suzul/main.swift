@@ -13,7 +13,7 @@ if options.has("--list-devices") {
     let devices = CardSource.devices(includeBuiltIn: options.has("--include-built-in"))
     if devices.isEmpty { print("no capture devices found") }
     for d in devices {
-        print("\(d.localizedName)  [model \(d.modelID)]")
+        print("\(d.localizedName)  [model \(d.modelID)]\(UsbLink.of(uniqueID: d.uniqueID).map { "  " + $0.summary } ?? "")")
         let best = CardSource.bestFormat(for: d)
         for f in CardSource.formats(of: d) { print("  \(f.description)\(f.format == best?.format ? "   <- would be used" : "")") }
     }

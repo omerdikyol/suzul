@@ -11,6 +11,8 @@ final class DrawerModel: ObservableObject {
         let mode: String
         /// Looks like a capture card (not a webcam or a virtual camera).
         let isCard: Bool
+        /// How it is plugged in, e.g. "USB 3 at 5 Gb/s, through USB3.1 Hub". Nil when not a USB device.
+        var link: UsbLink? = nil
     }
     enum Change {
         case frameGen(Bool), fps120(Bool), hudProtection(Bool), fastGen(Bool), evenPacing(Bool)
@@ -18,6 +20,7 @@ final class DrawerModel: ObservableObject {
         case muted(Bool), volume(Double)
         case showCounter(Bool), showLow(Bool), showDetail(Bool), corner(Int)
         case device(String), finishSetup(String), showOnboarding(Bool)
+        case autoUpdate(Bool), checkUpdate, download(URL)
     }
 
     // Live numbers.
@@ -56,6 +59,12 @@ final class DrawerModel: ObservableObject {
     /// Whether the welcome guide opens at every launch.
     @Published var showOnboarding = true
     @Published var showHelp = false
+    // Updates.
+    @Published var autoUpdate = true
+    /// A newer release than this app, once a check has found one.
+    @Published var update: Updater.Release?
+    /// What the last check found, for the line under "Check for updates", e.g. "Up to date (0.1.1)".
+    @Published var updateStatus = ""
 
     var change: (Change) -> Void = { _ in }
 }
@@ -77,6 +86,7 @@ struct ControlDrawer: View {
     var body: some View {
         VStack(spacing: 0) {
             title.padding(.horizontal, 20).padding(.top, 16).padding(.bottom, 12)
+            if let u = m.update { updateBanner(u).padding(.horizontal, 20).padding(.bottom, 14) }
             hero.padding(.horizontal, 20).padding(.bottom, 16)
             Rectangle().fill(Self.line).frame(height: 1)
             ScrollView(.vertical, showsIndicators: false) {
@@ -125,6 +135,15 @@ struct ControlDrawer: View {
                     section("Advanced", open: false) {
                         switchRow("bolt", "Fast generation", nil, bind(\.fastGen, Change.fastGen), Help.fastGen)
                         switchRow("metronome", "Even frame pacing", nil, bind(\.evenPacing, Change.evenPacing), Help.pacing)
+                        switchRow("arrow.down.circle", "Check for updates", nil, bind(\.autoUpdate, Change.autoUpdate), Help.updates)
+                        HStack(spacing: 10) {
+                            Color.clear.frame(width: 16)
+                            Button { m.change(.checkUpdate) } label: {
+                                Text("Check now →").font(.system(size: 12)).foregroundStyle(Self.accent)
+                            }
+                            .buttonStyle(.plain)
+                            Text(m.updateStatus).font(.system(size: 11)).foregroundStyle(Self.dim)
+                        }
                     }
                 }
                 .padding(.horizontal, 20).padding(.vertical, 18)
@@ -154,6 +173,21 @@ struct ControlDrawer: View {
             }
             .buttonStyle(.plain).help("What everything does, and how it works")
         }
+    }
+
+    private func updateBanner(_ u: Updater.Release) -> some View {
+        Button { m.change(.download(u.download)) } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.down.circle").font(.system(size: 12, weight: .light)).foregroundStyle(Self.accent)
+                Text("Suzul \(u.version) is out").font(.system(size: 12)).foregroundStyle(Self.cream)
+                Spacer()
+                Text("Download").font(.system(size: 12, weight: .medium)).foregroundStyle(Self.accent)
+            }
+            .padding(.horizontal, 10).padding(.vertical, 7)
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Self.accent.opacity(0.5), lineWidth: 1))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).help("Downloads the new disk image. Open it and drag Suzul to Applications, replacing this one.")
     }
 
     private var hero: some View {
@@ -228,6 +262,7 @@ struct ControlDrawer: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(d.name).font(.system(size: 13)).foregroundStyle(Self.cream)
                     Text(d.mode).font(.system(size: 11)).foregroundStyle(Self.dim)
+                    LinkLine(device: d, size: 11)
                 }
                 Spacer()
             }
@@ -241,6 +276,22 @@ struct ControlDrawer: View {
     }
     private func bind(_ path: KeyPath<DrawerModel, Int>, _ make: @escaping (Int) -> Change) -> Binding<Int> {
         Binding(get: { m[keyPath: path] }, set: { m.change(make($0)) })
+    }
+}
+
+/// A device's USB link under its name; in coral with what to do when it is too slow for 1080p at 60 fps.
+struct LinkLine: View {
+    let device: DrawerModel.Device
+    let size: CGFloat
+    var body: some View {
+        if let l = device.link {
+            let slow = device.isCard && l.isSlow
+            Text(l.summary).font(.system(size: size)).foregroundStyle(slow ? ControlDrawer.coral : ControlDrawer.dim)
+            if slow {
+                Text(UsbLink.slowWarning).font(.system(size: size)).foregroundStyle(ControlDrawer.coral)
+                    .fixedSize(horizontal: false, vertical: true).padding(.top, 2)
+            }
+        }
     }
 }
 
@@ -476,6 +527,7 @@ struct SetupSheet: View {
                                         }
                                     }
                                     Text(d.mode).font(.system(size: 11.5)).foregroundStyle(D.dim)
+                                    LinkLine(device: d, size: 11.5)
                                 }
                                 Spacer()
                             }
@@ -706,6 +758,8 @@ enum Help {
         long: "Puts the counter in any corner of the game, so it does not cover the game's own HUD.")
     static let fastGen = Entry(title: "Fast generation", short: "Keeps one CPU core busy so generation is twice as fast.",
         long: "Keeps one CPU core busy while frames arrive, which makes Apple's interpolator about twice as fast (9 ms instead of 16) and cuts delay. Off saves power.")
+    static let updates = Entry(title: "Check for updates", short: "Looks for a new Suzul on GitHub once a day.",
+        long: "Once a day Suzul asks GitHub for its latest release and, if it is newer, shows a Download button at the top of the sidebar. The request carries nothing about you or your Mac. Nothing is installed by itself: open the downloaded disk image and drag Suzul to Applications.")
     static let pacing = Entry(title: "Even frame pacing", short: "Shows frames at evenly spaced times. Leave it on.",
         long: "Shows each generated frame exactly halfway between two real ones, on a fixed delay, so motion is even no matter how long generation took. Off shows frames the moment they are ready: a few milliseconds quicker, visibly less smooth.")
 
