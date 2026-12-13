@@ -59,6 +59,7 @@ final class Upscaler {
     let queue: MTLCommandQueue
     private var cache: CVMetalTextureCache?
     private var convert: MTLComputePipelineState?
+    private var convert422: MTLComputePipelineState?
     private var post: MTLComputePipelineState?
     private var scaler: MTLFXSpatialScaler?
     private var scalerUsesHalf = true
@@ -73,7 +74,7 @@ final class Upscaler {
     private struct ConvertParams {
         var fullRange: UInt32
         var bt601: UInt32
-        var pad0: UInt32 = 0
+        var is2vuy: UInt32 = 0
         var pad1: UInt32 = 0
     }
 
@@ -95,7 +96,7 @@ final class Upscaler {
     struct ConvertParams {
         uint fullRange;
         uint bt601;
-        uint pad0;
+        uint is2vuy;
         uint pad1;
     };
 
@@ -145,6 +146,64 @@ final class Upscaler {
             );
         } else {
             // ITU-R BT.709
+            rgb = float3(
+                y + 1.5748 * cbcr.y,
+                y - 0.187324 * cbcr.x - 0.468124 * cbcr.y,
+                y + 1.8556 * cbcr.x
+            );
+        }
+        o.write(float4(saturate(rgb), 1.0), gid);
+    }
+
+    // Pass 1b: Packed 4:2:2 Y'CbCr (`yuvs`: Y0 Cb Y1 Cr, or `2vuy`: Cb Y0 Cr Y1) -> R'G'B' [0, 1] in rgba16Float.
+    // Preserves full vertical chroma resolution (2x 4:2:0) with exact co-sited horizontal chroma interpolation.
+    kernel void yuyvToRGB(texture2d<float, access::read> packed [[texture(0)]],
+                          texture2d<float, access::write> o [[texture(1)]],
+                          constant ConvertParams &p [[buffer(0)]],
+                          uint2 gid [[thread_position_in_grid]]) {
+        uint w = o.get_width(), h = o.get_height();
+        if (gid.x >= w || gid.y >= h) return;
+
+        uint px = gid.x >> 1;
+        uint maxPx = packed.get_width() - 1;
+        float4 cur = packed.read(uint2(px, gid.y));
+        bool odd = (gid.x & 1u) != 0u;
+
+        float y;
+        float2 cbcr;
+        if (p.is2vuy != 0u) {
+            // [Cb, Y0, Cr, Y1]
+            y = odd ? cur.a : cur.g;
+            cbcr = float2(cur.r, cur.b);
+            if (odd) {
+                float4 nxt = packed.read(uint2(min(px + 1, maxPx), gid.y));
+                cbcr = 0.5 * (cbcr + float2(nxt.r, nxt.b));
+            }
+        } else {
+            // yuvs: [Y0, Cb, Y1, Cr]
+            y = odd ? cur.b : cur.r;
+            cbcr = float2(cur.g, cur.a);
+            if (odd) {
+                float4 nxt = packed.read(uint2(min(px + 1, maxPx), gid.y));
+                cbcr = 0.5 * (cbcr + float2(nxt.g, nxt.a));
+            }
+        }
+
+        if (p.fullRange != 0u) {
+            cbcr = cbcr - (128.0 / 255.0);
+        } else {
+            y = (y - 16.0 / 255.0) * (255.0 / 219.0);
+            cbcr = (cbcr - 128.0 / 255.0) * (255.0 / 224.0);
+        }
+
+        float3 rgb;
+        if (p.bt601 != 0u) {
+            rgb = float3(
+                y + 1.4020 * cbcr.y,
+                y - 0.344136 * cbcr.x - 0.714136 * cbcr.y,
+                y + 1.7720 * cbcr.x
+            );
+        } else {
             rgb = float3(
                 y + 1.5748 * cbcr.y,
                 y - 0.187324 * cbcr.x - 0.468124 * cbcr.y,
@@ -238,17 +297,20 @@ final class Upscaler {
         guard let lib = try? d.makeLibrary(source: Upscaler.shader, options: nil),
               let f1 = lib.makeFunction(name: "nv12ToRGB"),
               let ps1 = try? d.makeComputePipelineState(function: f1),
+              let f1b = lib.makeFunction(name: "yuyvToRGB"),
+              let ps1b = try? d.makeComputePipelineState(function: f1b),
               let f2 = lib.makeFunction(name: "postProcess"),
               let ps2 = try? d.makeComputePipelineState(function: f2) else { return nil }
         convert = ps1
+        convert422 = ps1b
         post = ps2
     }
 
-    private func tex(_ pb: CVPixelBuffer, plane: Int, _ fmt: MTLPixelFormat, _ usage: MTLTextureUsage) -> (CVMetalTexture, MTLTexture)? {
+    private func tex(_ pb: CVPixelBuffer, plane: Int, _ fmt: MTLPixelFormat, _ usage: MTLTextureUsage, widthOverride: Int? = nil) -> (CVMetalTexture, MTLTexture)? {
         guard let cache else { return nil }
         var t: CVMetalTexture?
         let planar = CVPixelBufferIsPlanar(pb)
-        let w = planar ? CVPixelBufferGetWidthOfPlane(pb, plane) : CVPixelBufferGetWidth(pb)
+        let w = widthOverride ?? (planar ? CVPixelBufferGetWidthOfPlane(pb, plane) : CVPixelBufferGetWidth(pb))
         let h = planar ? CVPixelBufferGetHeightOfPlane(pb, plane) : CVPixelBufferGetHeight(pb)
         CVMetalTextureCacheCreateTextureFromImage(nil, cache, pb, [kCVMetalTextureUsage as String: usage.rawValue] as CFDictionary, fmt, w, h, plane, &t)
         guard let t, let m = CVMetalTextureGetTexture(t) else { return nil }
@@ -348,26 +410,46 @@ final class Upscaler {
         let cfg = config
         for (i, src) in srcs.enumerated() {
             guard CVPixelBufferGetWidth(src) == w, CVPixelBufferGetHeight(src) == h,
-                  let (k1, yT) = tex(src, plane: 0, .r8Unorm, .shaderRead),
-                  let (k2, cT) = tex(src, plane: 1, .rg8Unorm, .shaderRead),
                   let cb = queue.makeCommandBuffer(),
                   let enc1 = cb.makeComputeCommandEncoder() else { outs.append(nil); continue }
-            keep += [k1, k2]
+
+            let fmt = CVPixelBufferGetPixelFormatType(src)
+            let is422 = (fmt == kCVPixelFormatType_422YpCbCr8_yuvs || fmt == kCVPixelFormatType_422YpCbCr8)
 
             let outTex = outPool[outPoolIndex]
             outPoolIndex = (outPoolIndex + 1) % outPool.count
 
-            // Pass 1: NV12 -> RGB (display-referred [0,1] in rgba16Float)
-            var cp = ConvertParams(fullRange: detectRange(src) ? 1 : 0, bt601: detectBT601(src) ? 1 : 0)
-            enc1.setComputePipelineState(convert)
-            enc1.setTexture(yT, index: 0)
-            enc1.setTexture(cT, index: 1)
-            enc1.setTexture(inRGB[i], index: 2)
-            enc1.setBytes(&cp, length: MemoryLayout<ConvertParams>.size, index: 0)
-            let tw1 = convert.threadExecutionWidth, th1 = max(1, convert.maxTotalThreadsPerThreadgroup / tw1)
-            enc1.dispatchThreadgroups(MTLSize(width: (w + tw1 - 1) / tw1, height: (h + th1 - 1) / th1, depth: 1),
-                                      threadsPerThreadgroup: MTLSize(width: tw1, height: th1, depth: 1))
-            enc1.endEncoding()
+            // Pass 1: 4:2:2 (yuyvToRGB) or 4:2:0 (nv12ToRGB) -> RGB [0,1] in rgba16Float
+            var cp = ConvertParams(
+                fullRange: detectRange(src) ? 1 : 0,
+                bt601: detectBT601(src) ? 1 : 0,
+                is2vuy: fmt == kCVPixelFormatType_422YpCbCr8 ? 1 : 0
+            )
+            if is422, let convert422, let (k1, pT) = tex(src, plane: 0, .rgba8Unorm, .shaderRead, widthOverride: w / 2) {
+                keep.append(k1)
+                enc1.setComputePipelineState(convert422)
+                enc1.setTexture(pT, index: 0)
+                enc1.setTexture(inRGB[i], index: 1)
+                enc1.setBytes(&cp, length: MemoryLayout<ConvertParams>.size, index: 0)
+                let tw1 = convert422.threadExecutionWidth, th1 = max(1, convert422.maxTotalThreadsPerThreadgroup / tw1)
+                enc1.dispatchThreadgroups(MTLSize(width: (w + tw1 - 1) / tw1, height: (h + th1 - 1) / th1, depth: 1),
+                                          threadsPerThreadgroup: MTLSize(width: tw1, height: th1, depth: 1))
+                enc1.endEncoding()
+            } else if let (k1, yT) = tex(src, plane: 0, .r8Unorm, .shaderRead),
+                      let (k2, cT) = tex(src, plane: 1, .rg8Unorm, .shaderRead) {
+                keep += [k1, k2]
+                enc1.setComputePipelineState(convert)
+                enc1.setTexture(yT, index: 0)
+                enc1.setTexture(cT, index: 1)
+                enc1.setTexture(inRGB[i], index: 2)
+                enc1.setBytes(&cp, length: MemoryLayout<ConvertParams>.size, index: 0)
+                let tw1 = convert.threadExecutionWidth, th1 = max(1, convert.maxTotalThreadsPerThreadgroup / tw1)
+                enc1.dispatchThreadgroups(MTLSize(width: (w + tw1 - 1) / tw1, height: (h + th1 - 1) / th1, depth: 1),
+                                          threadsPerThreadgroup: MTLSize(width: tw1, height: th1, depth: 1))
+                enc1.endEncoding()
+            } else {
+                enc1.endEncoding(); outs.append(nil); continue
+            }
 
             // Pass 2: MetalFX spatial upscale (if active)
             let postInput: MTLTexture

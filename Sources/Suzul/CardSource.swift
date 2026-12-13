@@ -86,7 +86,13 @@ final class CardSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         summary = "\(device.localizedName): \(f.width)x\(f.height) at \(Int(f.fps.rounded())) fps, \(f.subtype) \(f.compressed ? "(COMPRESSED mode)" : "(uncompressed)")"
 
         let out = AVCaptureVideoDataOutput()
-        out.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+        // Keep native uncompressed 4:2:2 (yuvs / 2vuy) when the card offers it, so real frames preserve
+        // full vertical chroma resolution all the way into the Metal shader (matching Windows YUY2).
+        let outPixelFormat: OSType
+        if f.subtype == "yuvs" { outPixelFormat = kCVPixelFormatType_422YpCbCr8_yuvs }
+        else if f.subtype == "2vuy" { outPixelFormat = kCVPixelFormatType_422YpCbCr8 }
+        else { outPixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange }
+        out.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: outPixelFormat,
                              kCVPixelBufferWidthKey as String: width, kCVPixelBufferHeightKey as String: height]
         out.alwaysDiscardsLateVideoFrames = true
         out.setSampleBufferDelegate(self, queue: queue)

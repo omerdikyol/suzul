@@ -108,16 +108,34 @@ struct RepeatDetector {
         return (min((lo * hi).squareRoot(), 3), lo, hi)
     }
 
+    /// Returns luma pointer, row stride, width, height, horizontal byte step (1 for 4:2:0, 2 for 4:2:2), and byte offset (0 or 1).
+    static func lumaLayout(_ p: CVPixelBuffer) -> (ptr: UnsafePointer<UInt8>, stride: Int, width: Int, height: Int, step: Int, offset: Int)? {
+        if CVPixelBufferIsPlanar(p) {
+            guard let r = CVPixelBufferGetBaseAddressOfPlane(p, 0) else { return nil }
+            return (UnsafePointer(r.assumingMemoryBound(to: UInt8.self)), CVPixelBufferGetBytesPerRowOfPlane(p, 0),
+                    CVPixelBufferGetWidthOfPlane(p, 0), CVPixelBufferGetHeightOfPlane(p, 0), 1, 0)
+        } else {
+            guard let r = CVPixelBufferGetBaseAddress(p) else { return nil }
+            let fmt = CVPixelBufferGetPixelFormatType(p)
+            let off = (fmt == kCVPixelFormatType_422YpCbCr8) ? 1 : 0  // 2vuy: Cb Y0 Cr Y1; yuvs: Y0 Cb Y1 Cr
+            return (UnsafePointer(r.assumingMemoryBound(to: UInt8.self)), CVPixelBufferGetBytesPerRow(p),
+                    CVPixelBufferGetWidth(p), CVPixelBufferGetHeight(p), 2, off)
+        }
+    }
+
     /// How different two frames' brightness histograms are, 0 (same) to 1 (no overlap), on a sparse grid.
     static func histogramDistance(_ a: CVPixelBuffer, _ b: CVPixelBuffer) -> Double {
         func hist(_ p: CVPixelBuffer) -> [Int] {
             CVPixelBufferLockBaseAddress(p, .readOnly); defer { CVPixelBufferUnlockBaseAddress(p, .readOnly) }
             var h = [Int](repeating: 0, count: 32)
-            guard let r = CVPixelBufferGetBaseAddressOfPlane(p, 0) else { return h }
-            let px = r.assumingMemoryBound(to: UInt8.self), st = CVPixelBufferGetBytesPerRowOfPlane(p, 0)
-            let w = CVPixelBufferGetWidthOfPlane(p, 0), hh = CVPixelBufferGetHeightOfPlane(p, 0)
+            guard let l = lumaLayout(p) else { return h }
             var y = 0
-            while y < hh { var x = 0; while x < w { h[Int(px[y * st + x]) >> 3] += 1; x += 8 }; y += 8 }
+            while y < l.height {
+                let row = l.ptr + y * l.stride + l.offset
+                var x = 0
+                while x < l.width { h[Int(row[x * l.step]) >> 3] += 1; x += 8 }
+                y += 8
+            }
             return h
         }
         let ha = hist(a), hb = hist(b), n = ha.reduce(0, +)
@@ -134,15 +152,14 @@ struct RepeatDetector {
     static func difference(_ a: CVPixelBuffer, _ b: CVPixelBuffer) -> Double {
         CVPixelBufferLockBaseAddress(a, .readOnly); CVPixelBufferLockBaseAddress(b, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(a, .readOnly); CVPixelBufferUnlockBaseAddress(b, .readOnly) }
-        guard let ra = CVPixelBufferGetBaseAddressOfPlane(a, 0), let rb = CVPixelBufferGetBaseAddressOfPlane(b, 0) else { return 255 }
-        let pa = ra.assumingMemoryBound(to: UInt8.self), pb = rb.assumingMemoryBound(to: UInt8.self)
-        let sa = CVPixelBufferGetBytesPerRowOfPlane(a, 0), sb = CVPixelBufferGetBytesPerRowOfPlane(b, 0)
-        let w = min(CVPixelBufferGetWidthOfPlane(a, 0), CVPixelBufferGetWidthOfPlane(b, 0))
-        let h = min(CVPixelBufferGetHeightOfPlane(a, 0), CVPixelBufferGetHeightOfPlane(b, 0))
+        guard let la = lumaLayout(a), let lb = lumaLayout(b) else { return 255 }
+        let w = min(la.width, lb.width), h = min(la.height, lb.height)
         var sum = 0, n = 0, y = 0
         while y < h {
+            let ra = la.ptr + y * la.stride + la.offset
+            let rb = lb.ptr + y * lb.stride + lb.offset
             var x = 0
-            while x < w { sum += abs(Int(pa[y * sa + x]) - Int(pb[y * sb + x])); n += 1; x += 6 }
+            while x < w { sum += abs(Int(ra[x * la.step]) - Int(rb[x * lb.step])); n += 1; x += 6 }
             y += 6
         }
         return n == 0 ? 255 : Double(sum) / Double(n)

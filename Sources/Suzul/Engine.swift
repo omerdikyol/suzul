@@ -157,11 +157,14 @@ final class Engine {
     private var nRealTotal = 0
     private static func meanBrightness(_ a: CVPixelBuffer) -> Double {
         CVPixelBufferLockBaseAddress(a, .readOnly); defer { CVPixelBufferUnlockBaseAddress(a, .readOnly) }
-        guard let r = CVPixelBufferGetBaseAddressOfPlane(a, 0) else { return 0 }
-        let p = r.assumingMemoryBound(to: UInt8.self), st = CVPixelBufferGetBytesPerRowOfPlane(a, 0)
-        let w = CVPixelBufferGetWidthOfPlane(a, 0), h = CVPixelBufferGetHeightOfPlane(a, 0)
+        guard let l = RepeatDetector.lumaLayout(a) else { return 0 }
         var sum = 0, n = 0, y = 8
-        while y < h { var x = 8; while x < w { sum += Int(p[y * st + x]); n += 1; x += 16 }; y += 16 }
+        while y < l.height {
+            let row = l.ptr + y * l.stride + l.offset
+            var x = 8
+            while x < l.width { sum += Int(row[x * l.step]); n += 1; x += 16 }
+            y += 16
+        }
         return n == 0 ? 0 : Double(sum) / Double(n)
     }
 
@@ -179,6 +182,8 @@ final class Engine {
             }
         }
         guard let cur = generator.copy(pb) else { return }
+        // Preserve full uncompressed 4:2:2 chroma for displaying the real frame when the card delivers yuvs/2vuy.
+        let curDisplay = generator.copyRaw422(pb) ?? cur
         let gap = prev == nil ? 0 : cap - prevCap
         if prev != nil, gap > 0.004, gap < 0.2 { interval = interval * 0.8 + gap * 0.2 }
         let bright = nRealTotal % 15 == 0 ? Engine.meanBrightness(pb) : -1
@@ -204,7 +209,7 @@ final class Engine {
         guard let up = upscaler, let disp = display else { return }
         lock.lock(); let ow = outW, oh = outH, cfg = _pictureConfig; lock.unlock()
         let tUp = hostNow()
-        let frames = mids + [cur]
+        let frames = mids + [curDisplay]
         up.config = cfg
         let done = up.process(frames, outW: ow, outH: oh, upscale: upscaleOn)
         var midTex: [MTLTexture] = []

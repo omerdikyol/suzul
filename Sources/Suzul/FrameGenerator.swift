@@ -24,8 +24,10 @@ final class FrameGenerator {
     /// over four 1080p tiles, more than the 33 ms between real frames, against 9.9 ms at 720p.
     var framesBetween = 1
     private var processor: VTFrameProcessor?
-    private var sourcePool: CVPixelBufferPool?, outputPool: CVPixelBufferPool?   // full frame size
+    private var sourcePool: CVPixelBufferPool?, outputPool: CVPixelBufferPool?   // full frame size (4:2:0)
     private var tileSrcPool: CVPixelBufferPool?, tileOutPool: CVPixelBufferPool?  // tile size, tiled mode only
+    private var raw422Pool: CVPixelBufferPool?
+    private var raw422Format: OSType = 0
 
     /// A tile's top-left corner in the frame, and the part of the frame it writes (x0..<x1, y0..<y1).
     private struct Tile { let x, y, x0, y0, x1, y1: Int }
@@ -105,22 +107,96 @@ final class FrameGenerator {
 
     func stop() {
         processor?.endSession()
-        processor = nil; sourcePool = nil; outputPool = nil; tileSrcPool = nil; tileOutPool = nil
+        processor = nil; sourcePool = nil; outputPool = nil; tileSrcPool = nil; tileOutPool = nil; raw422Pool = nil; raw422Format = 0
         tiled = false; tiles = []
     }
 
     /// A new, uninitialised frame buffer in the layout the interpolator reads (4:2:0 bi-planar, video range).
     func newSourceBuffer() -> CVPixelBuffer? { sourcePool.flatMap(newBuffer) }
 
-    /// Copies a captured frame into a buffer the interpolator can read. Capture buffers are recycled by their
-    /// source, so every frame that is kept gets its own copy.
+    /// Copies a captured frame into a 4:2:0 buffer the interpolator can read. Accepts both 4:2:0 bi-planar
+    /// (`420v`/`420f`) and packed 4:2:2 (`yuvs`/`2vuy`), preserving the colour matrix attachment.
     func copy(_ src: CVPixelBuffer) -> CVPixelBuffer? {
         guard let dst = newSourceBuffer() else { return nil }
-        Self.copyRect(from: src, 0, 0, to: dst, 0, 0, width: min(CVPixelBufferGetWidth(src), width), height: min(CVPixelBufferGetHeight(src), height))
+        let w = min(CVPixelBufferGetWidth(src), width) & ~1
+        let h = min(CVPixelBufferGetHeight(src), height) & ~1
+        if CVPixelBufferIsPlanar(src) {
+            Self.copyRect(from: src, 0, 0, to: dst, 0, 0, width: w, height: h)
+        } else {
+            Self.convert422To420(from: src, to: dst, width: w, height: h)
+        }
         if let m = CVBufferCopyAttachment(src, kCVImageBufferYCbCrMatrixKey, nil) {
             CVBufferSetAttachment(dst, kCVImageBufferYCbCrMatrixKey, m, .shouldPropagate)
         }
         return dst
+    }
+
+    /// Copies a packed 4:2:2 (`yuvs`/`2vuy`) captured frame into a Metal-compatible 4:2:2 buffer so real frames
+    /// keep full uncompressed 4:2:2 chroma all the way into the Metal shader.
+    func copyRaw422(_ src: CVPixelBuffer) -> CVPixelBuffer? {
+        let fmt = CVPixelBufferGetPixelFormatType(src)
+        guard fmt == kCVPixelFormatType_422YpCbCr8_yuvs || fmt == kCVPixelFormatType_422YpCbCr8 else { return nil }
+        let w = CVPixelBufferGetWidth(src), h = CVPixelBufferGetHeight(src)
+        if raw422Pool == nil || raw422Format != fmt {
+            var p: CVPixelBufferPool?
+            let attrs: [String: Any] = [
+                kCVPixelBufferWidthKey as String: w,
+                kCVPixelBufferHeightKey as String: h,
+                kCVPixelBufferPixelFormatTypeKey as String: fmt,
+                kCVPixelBufferMetalCompatibilityKey as String: true,
+                kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()
+            ]
+            CVPixelBufferPoolCreate(nil, nil, attrs as CFDictionary, &p)
+            raw422Pool = p; raw422Format = fmt
+        }
+        guard let pool = raw422Pool, let dst = newBuffer(pool) else { return nil }
+        CVPixelBufferLockBaseAddress(src, .readOnly); CVPixelBufferLockBaseAddress(dst, [])
+        defer { CVPixelBufferUnlockBaseAddress(src, .readOnly); CVPixelBufferUnlockBaseAddress(dst, []) }
+        if let s = CVPixelBufferGetBaseAddress(src), let d = CVPixelBufferGetBaseAddress(dst) {
+            let ss = CVPixelBufferGetBytesPerRow(src), ds = CVPixelBufferGetBytesPerRow(dst)
+            let rowBytes = min(w * 2, ss, ds)
+            if ss == ds && rowBytes == ss {
+                memcpy(d, s, ss * h)
+            } else {
+                for y in 0..<h { memcpy(d + y * ds, s + y * ss, rowBytes) }
+            }
+        }
+        if let m = CVBufferCopyAttachment(src, kCVImageBufferYCbCrMatrixKey, nil) {
+            CVBufferSetAttachment(dst, kCVImageBufferYCbCrMatrixKey, m, .shouldPropagate)
+        }
+        return dst
+    }
+
+    /// Converts packed 4:2:2 (`yuvs`: Y0 Cb Y1 Cr, or `2vuy`: Cb Y0 Cr Y1) to bi-planar 4:2:0 (`420v`).
+    private static func convert422To420(from src: CVPixelBuffer, to dst: CVPixelBuffer, width w: Int, height h: Int) {
+        CVPixelBufferLockBaseAddress(src, .readOnly); CVPixelBufferLockBaseAddress(dst, [])
+        defer { CVPixelBufferUnlockBaseAddress(src, .readOnly); CVPixelBufferUnlockBaseAddress(dst, []) }
+        guard let sp = CVPixelBufferGetBaseAddress(src)?.assumingMemoryBound(to: UInt8.self),
+              let dy = CVPixelBufferGetBaseAddressOfPlane(dst, 0)?.assumingMemoryBound(to: UInt8.self),
+              let duv = CVPixelBufferGetBaseAddressOfPlane(dst, 1)?.assumingMemoryBound(to: UInt8.self) else { return }
+        let ss = CVPixelBufferGetBytesPerRow(src)
+        let dys = CVPixelBufferGetBytesPerRowOfPlane(dst, 0)
+        let duvs = CVPixelBufferGetBytesPerRowOfPlane(dst, 1)
+        let is2vuy = CVPixelBufferGetPixelFormatType(src) == kCVPixelFormatType_422YpCbCr8
+        let pairs = w >> 1
+        let y0Off = is2vuy ? 1 : 0, cbOff = is2vuy ? 0 : 1, y1Off = is2vuy ? 3 : 2, crOff = is2vuy ? 2 : 3
+        for row in stride(from: 0, to: h, by: 2) {
+            let s0 = sp + row * ss
+            let s1 = sp + (row + 1) * ss
+            let y0 = dy + row * dys
+            let y1 = dy + (row + 1) * dys
+            let uv = duv + (row >> 1) * duvs
+            for p in 0..<pairs {
+                let b = p << 2
+                let x = p << 1
+                y0[x]     = s0[b + y0Off]
+                y0[x + 1] = s0[b + y1Off]
+                y1[x]     = s1[b + y0Off]
+                y1[x + 1] = s1[b + y1Off]
+                uv[x]     = UInt8((Int(s0[b + cbOff]) + Int(s1[b + cbOff]) + 1) >> 1)
+                uv[x + 1] = UInt8((Int(s0[b + crOff]) + Int(s1[b + crOff]) + 1) >> 1)
+            }
+        }
     }
 
     /// Generates the `framesBetween` frames evenly spaced between `previous` and `current`, in time order.
