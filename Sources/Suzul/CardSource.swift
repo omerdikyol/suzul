@@ -43,16 +43,20 @@ final class CardSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         }
     }
 
-    /// Picks the card's mode: 60 fps uncompressed 1080p first, then 60 fps uncompressed 720p,
-    /// avoiding compressed MJPEG whenever an uncompressed 60 fps mode is available (MJPEG degrades
-    /// colour/detail and adds frame-to-frame noise that hurts repeat detection).
+    /// Picks the card's mode: 60 fps uncompressed 1080p first, strongly preferring `yuvs`/`2vuy` (true
+    /// uncompressed 4:2:2 YUY2) over `420v`.
+    ///
+    /// Critical macOS UVC quirk: on many USB 3 capture cards (including MS2130), macOS's UVC driver decodes
+    /// the card's compressed MJPEG stream in the system daemon and exposes it to AVFoundation as `420v`,
+    /// while exposing the true uncompressed stream as `yuvs`. Picking `yuvs` avoids hidden MJPEG compression
+    /// artifacts, muddy colours, and frame-to-frame noise.
     static func bestFormat(for device: AVCaptureDevice) -> Format? {
         func score(_ f: Format) -> Int {
             var s = (f.fps >= 59 ? 1000 : Int(f.fps)) + (f.compressed ? 0 : 300)
-            s += f.height == 1080 ? 80 : (f.height == 720 ? 30 : 0)
+            s += f.height == 1080 ? 200 : (f.height == 720 ? 100 : 0)
             if f.height > 1080 { s -= 40 }
-            if f.subtype == "420v" || f.subtype == "420f" { s += 15 }
-            else if f.subtype == "yuvs" || f.subtype == "2vuy" { s += 10 }
+            if f.subtype == "yuvs" || f.subtype == "2vuy" { s += 30 }
+            else if f.subtype == "420v" || f.subtype == "420f" { s += 5 }
             return s
         }
         var best: Format?
