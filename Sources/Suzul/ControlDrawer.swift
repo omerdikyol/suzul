@@ -15,8 +15,8 @@ final class DrawerModel: ObservableObject {
         var link: UsbLink? = nil
     }
     enum Change {
-        case frameGen(Bool), fps120(Bool), hudProtection(Bool), fastGen(Bool), evenPacing(Bool)
-        case upscaler(Bool), sharpen(Int), contrast(Int), colour(Int), hdr(Int)
+        case frameGen(Bool), fps120(Bool), hudProtection(Bool), cadence(Int), fastGen(Bool), evenPacing(Bool)
+        case upscaler(Bool), sharpen(Int), contrast(Int), colour(Int), hdr(Int), colorRange(Int), colorSpace(Int), gammaMode(Int)
         case muted(Bool), volume(Double)
         case showCounter(Bool), showLow(Bool), showDetail(Bool), corner(Int)
         case device(String), finishSetup(String), showOnboarding(Bool)
@@ -39,6 +39,7 @@ final class DrawerModel: ObservableObject {
     @Published var frameGen = true
     @Published var fps120 = false
     @Published var hudProtection = true
+    @Published var cadence = 0
     @Published var fastGen = true
     @Published var evenPacing = true
     @Published var upscaler = true
@@ -46,6 +47,9 @@ final class DrawerModel: ObservableObject {
     @Published var contrast = 0
     @Published var colour = 0
     @Published var hdr = 0
+    @Published var colorRange = 0
+    @Published var colorSpace = 0
+    @Published var gammaMode = 0
     @Published var muted = false
     @Published var volume = 1.0
     @Published var showCounter = true
@@ -95,6 +99,7 @@ struct ControlDrawer: View {
                         switchRow("wand.and.rays", "Frame generation", "G", bind(\.frameGen, Change.frameGen), Help.frameGen)
                         switchRow("forward", "120 fps", "H", bind(\.fps120, Change.fps120), Help.fps120)
                         switchRow("text.viewfinder", "HUD protection", "P", bind(\.hudProtection, Change.hudProtection), Help.hudProtection)
+                        choiceRow("metronome", "Cadence", nil, ["auto", "30 fps lock"], bind(\.cadence, Change.cadence), Help.cadence)
                     }
                     section("Picture") {
                         switchRow("arrow.up.left.and.arrow.down.right", "Upscaler", "U", bind(\.upscaler, Change.upscaler), Help.upscaler)
@@ -102,6 +107,9 @@ struct ControlDrawer: View {
                         choiceRow("circle.lefthalf.filled", "Contrast", nil, ["normal", "more", "most"], bind(\.contrast, Change.contrast), Help.contrast)
                         choiceRow("drop", "Colour", nil, ["normal", "more", "most"], bind(\.colour, Change.colour), Help.colour)
                         choiceRow("sun.max", "HDR", "D", ["off", "on", "strong"], bind(\.hdr, Change.hdr), Help.hdr)
+                        choiceRow("slider.horizontal.below.rectangle", "Range", nil, ["auto", "limited", "full"], bind(\.colorRange, Change.colorRange), Help.colorRange)
+                        choiceRow("paintpalette", "Colour space", nil, ["auto", "BT.709", "BT.601"], bind(\.colorSpace, Change.colorSpace), Help.colorSpace)
+                        choiceRow("dial.medium", "Gamma", nil, ["2.2", "sRGB", "2.4"], bind(\.gammaMode, Change.gammaMode), Help.gammaMode)
                     }
                     section("Sound") {
                         switchRow("speaker.wave.2", "Sound", "A", Binding(get: { !m.muted }, set: { m.change(.muted(!$0)) }), Help.sound)
@@ -735,17 +743,25 @@ enum Help {
     static let fps120 = Entry(title: "120 fps", short: "Three generated frames per pair: 30 becomes 120, at 720p.",
         long: "Generates three frames between each pair instead of one, for 120 fps. To fit in time on this Mac it runs at 720p, so the picture is softer, and it adds about 10 ms more delay. Set your screen to 120 Hz for it. Changing it restarts the picture for a moment.")
     static let hudProtection = Entry(title: "HUD protection", short: "Keeps still HUD text, crosshair and bars sharp in generated frames.",
-        long: "Parts of the picture that are the same in both real frames, like HUD text, the crosshair or health bars, are copied straight into the generated frame instead of being smeared with the motion around them. Things that move or are see-through, like a rotating minimap, are not protected.")
+        long: "Parts of the picture that stay still across multiple real frames, like HUD text, the crosshair or health bars, are restored when interpolation smears them. Moving skies, roads and shadows are left smooth.")
+    static let cadence = Entry(title: "Cadence", short: "Auto detects 30 vs 60 fps; 30 fps lock forces steady 2:2 repeat dropping.",
+        long: "Auto locks onto a 30 fps game's alternating rhythm and passes true 60 fps games straight through. Use 30 fps lock if a noisy capture card or dark scene causes auto detection to slip back to 30 fps.")
     static let upscaler = Entry(title: "Upscaler", short: "Scales the picture to your screen's real pixels with MetalFX.",
-        long: "When the window is bigger than the picture, Apple's MetalFX scaler enlarges it to your screen's real pixel size, which is sharper than plain stretching. It does nothing when the window is the picture's size or smaller.")
-    static let sharpening = Entry(title: "Sharpening", short: "Crisper edges while upscaling. K cycles the levels.",
-        long: "Sharpens edges before upscaling, the way AMD's CAS does: strongly on soft detail, gently on edges that are already hard, so no bright halos. Only applies while upscaling, so a window at the picture's own size stays untouched.")
+        long: "When the window is bigger than the picture, Apple's MetalFX scaler enlarges it in 16-bit float to your screen's real pixel size, which is sharper than plain stretching.")
+    static let sharpening = Entry(title: "Sharpening", short: "Crisper edges after upscaling. K cycles the levels.",
+        long: "Luminance-guided AMD CAS sharpening applied at output resolution after MetalFX, so detail gets crisper without bright halos or color fringing.")
     static let contrast = Entry(title: "Contrast", short: "More mid-tone contrast; black and white stay put.",
         long: "Adds contrast in the mid-tones with a gentle S-curve. Pure black and pure white do not move, so nothing clips. Normal shows the console's picture unchanged.")
     static let colour = Entry(title: "Colour", short: "Stronger colours: +15% or +30% saturation.",
-        long: "Makes colours stronger by 15% (More) or 30% (Much more) without changing brightness. Normal shows the console's colours unchanged.")
+        long: "Makes colours stronger by 15% (More) or 30% (Much more) in linear light without shifting hues. Normal shows the console's colours unchanged.")
     static let hdr = Entry(title: "HDR", short: "Turns the picture into HDR on an HDR screen. D cycles.",
-        long: "On a screen that can show HDR (a MacBook Pro's XDR screen, an HDR monitor), brightens highlights like the sky, lights and reflections to about 600 nits (On) or 1000 nits (Strong), while mid-tones stay nearly where they were. Similar to RTX Video HDR. Costs a little GPU time, so it can add a few milliseconds of delay.")
+        long: "On an HDR/XDR screen, expands highlights directly in 16-bit float Extended Dynamic Range with a smooth roll-off matched to your display's headroom, keeping mid-tones and colours accurate.")
+    static let colorRange = Entry(title: "Range", short: "Video range (16–235) vs Full range (0–255).",
+        long: "Auto follows the capture buffer's format. Switch to Limited if blacks look grey/washed out, or Full if blacks are crushed and highlights clip.")
+    static let colorSpace = Entry(title: "Colour space", short: "Y'CbCr matrix: BT.709 (HD) or BT.601 (some USB cards).",
+        long: "Auto reads the capture card's tag and defaults to BT.709. Some USB capture cards send BT.601 even at 1080p; switching here fixes shifted reds and greens.")
+    static let gammaMode = Entry(title: "Gamma", short: "Display transfer curve: 2.2 (TV standard), sRGB, or 2.4.",
+        long: "Console games are mastered for TV gamma 2.2–2.4. Pure 2.2 avoids the lifted grey near-blacks of the sRGB curve; 2.4 gives deeper shadows in a dark room.")
     static let sound = Entry(title: "Sound", short: "The game's sound, delayed to match the picture.",
         long: "Plays the capture card's sound, held back by exactly as much as the picture is, so voices stay in step with lips. Volume: the slider, or − and = on the keyboard.")
     static let counter = Entry(title: "Frame-rate counter", short: "The small counter in the corner of the game.",
@@ -769,8 +785,8 @@ enum Help {
     static let graph = "Time between frames reaching your screen, newest on the right. Even low bars are smooth; tall amber or red bars are stutters."
 
     static let groups: [(String, [Entry])] = [
-        ("Motion", [frameGen, fps120, hudProtection]),
-        ("Picture", [upscaler, sharpening, contrast, colour, hdr]),
+        ("Motion", [frameGen, fps120, hudProtection, cadence]),
+        ("Picture", [upscaler, sharpening, contrast, colour, hdr, colorRange, colorSpace, gammaMode]),
         ("Sound and display", [sound, counter, low1, detail, corner]),
         ("Advanced", [fastGen, pacing]),
     ]

@@ -2,110 +2,248 @@ import CoreVideo
 import Metal
 import MetalFX
 
-/// Upscales frames to the window's real pixel size with Apple's MetalFX spatial scaler. Without it the display
-/// just stretches the 1080p frame. Also where sharpening and the picture control (contrast, colour) happen; with
-/// no scaling to do (`outW`/`outH` not bigger than the frame) it only converts and adjusts, at the frame's size.
+/// Picture & color configuration for the unified Metal pipeline.
+struct PictureConfig: Equatable {
+    enum ColorRange: Int, CaseIterable {
+        case auto = 0, limited = 1, full = 2
+        var label: String {
+            switch self { case .auto: "auto"; case .limited: "limited"; case .full: "full" }
+        }
+    }
+    enum ColorSpace: Int, CaseIterable {
+        case auto = 0, bt709 = 1, bt601 = 2
+        var label: String {
+            switch self { case .auto: "auto"; case .bt709: "BT.709"; case .bt601: "BT.601" }
+        }
+    }
+    enum GammaMode: Int, CaseIterable {
+        case gamma22 = 0, srgb = 1, gamma24 = 2
+        var label: String {
+            switch self { case .gamma22: "2.2"; case .srgb: "sRGB"; case .gamma24: "2.4" }
+        }
+    }
+
+    /// Post-upscale CAS sharpening strength, 0 (off) to 1.
+    var sharpen: Float = 0.5
+    /// Mid-tone contrast boost, 0 = none.
+    var contrast: Float = 0
+    /// Linear-light saturation, 1 = unchanged.
+    var saturation: Float = 1
+    /// HDR/EDR highlight expansion, 0 = SDR.
+    var hdrBoost: Float = 0
+    /// Input Y'CbCr range (Auto inspects the pixel buffer format).
+    var colorRange: ColorRange = .auto
+    /// Input Y'CbCr matrix (Auto inspects the buffer attachment, defaulting to BT.709).
+    var colorSpace: ColorSpace = .auto
+    /// Console/display transfer curve: 2.2 (TV standard) avoids sRGB's lifted near-blacks.
+    var gammaMode: GammaMode = .gamma22
+    /// Available EDR headroom from the display (1.0 on SDR screens, >1.0 on XDR/HDR displays).
+    var edrHeadroom: Float = 1.0
+}
+
+/// Unified 16-bit float Metal color, upscaling (MetalFX), post-upscale CAS sharpening, and EDR/HDR pipeline.
 ///
-/// Everything happens on the GPU in one submission per pair of frames: a small compute shader turns the video's
-/// Y'CbCr into RGB, then MetalFX scales it. Measured at 1080p -> 3024x1702: 3-5 ms per pair. (A first version that
-/// converted colour with a separate CPU-side call and waited on the GPU once per frame measured 6.6 ms.)
+/// Pipeline per frame (single GPU command buffer per batch):
+/// 1. `nv12ToRGB`: Y'CbCr -> R'G'B' (display-referred, 0..1) into `.rgba16Float`, with exact BT.709/BT.601 matrix,
+///    Limited/Full range, and left-sited 4:2:0 chroma sampling.
+/// 2. `MTLFXSpatialScaler` (when upscaling): scales `.rgba16Float` -> `.rgba16Float` in perceptual space.
+/// 3. `postProcess`: runs at output resolution on `.rgba16Float` — luminance-guided AMD CAS sharpening (on
+///    normalized 0..1 values, after upscaling so MetalFX never amplifies ringing), contrast S-curve, gamma
+///    decode (2.2 / sRGB / 2.4) to linear light, linear-light saturation, and smooth chromaticity-preserving
+///    EDR highlight expansion clamped cleanly to the screen's EDR headroom.
+///
+/// Outputs `.rgba16Float` extended-linear-sRGB `MTLTexture`s directly for `MetalDisplay` (no 8-bit quantization,
+/// no 4:2:0 HDR re-subsampling, and identical color whether upscaling is on or off).
 final class Upscaler {
-    private let dev: MTLDevice, queue: MTLCommandQueue
+    let device: MTLDevice
+    let queue: MTLCommandQueue
     private var cache: CVMetalTextureCache?
     private var convert: MTLComputePipelineState?
+    private var post: MTLComputePipelineState?
     private var scaler: MTLFXSpatialScaler?
-    private var mids: [MTLTexture] = []
-    private var outPool: CVPixelBufferPool?
+    private var scalerUsesHalf = true
+    private var inRGB: [MTLTexture] = []
+    private var scaledRGB: [MTLTexture] = []
+    private var outPool: [MTLTexture] = []
+    private var outPoolIndex = 0
     private var key = ""
-    /// Sharpening strength before scaling, 0 (off) to 1. See the shader.
-    var sharpen: Float = 0
-    /// Picture control. `contrast`: extra mid-tone contrast, 0 = none (black and white stay put). `saturation`:
-    /// colour strength, 1 = unchanged.
-    var contrast: Float = 0, saturation: Float = 1
-    /// HDR: 0 shows the picture as SDR. Above 0 the output is HDR10 (PQ, BT.2020, 10-bit) with highlights expanded:
-    /// linear light is multiplied by 1 + hdrBoost * L^2 (L its luminance, 0...1), SDR white at 203 nits (BT.2408).
-    /// So white reaches 203 * (1 + hdrBoost) nits while mid-tones barely move: 2 gives about 600, 4 about 1000.
-    /// Measured: macOS shows such frames through AVSampleBufferDisplayLayer with EDR (an XDR screen's headroom
-    /// went from 1.0 to 3.2 while a PQ test frame was up).
-    var hdrBoost: Float = 0
-    private var toHDR: MTLComputePipelineState?
-    private var hdrPool: CVPixelBufferPool?
-    private var hdrRGB: [MTLTexture] = []
+
+    var config = PictureConfig()
+
+    private struct ConvertParams {
+        var fullRange: UInt32
+        var bt601: UInt32
+        var pad0: UInt32 = 0
+        var pad1: UInt32 = 0
+    }
+
+    private struct PostParams {
+        var sharpen: Float
+        var contrast: Float
+        var saturation: Float
+        var hdrBoost: Float
+        var edrHeadroom: Float
+        var gammaMode: UInt32
+        var pad0: Float = 0
+        var pad1: Float = 0
+    }
+
     private static let shader = """
     #include <metal_stdlib>
     using namespace metal;
-    // BT.709, video range (16-235 / 16-240).
-    // With sharp > 0, brightness is sharpened first, the way AMD's CAS does it: a negative-lobe blend with the four
-    // neighbours, weaker where local contrast is already high, so edges get crisper without bright or dark halos.
+
+    struct ConvertParams {
+        uint fullRange;
+        uint bt601;
+        uint pad0;
+        uint pad1;
+    };
+
+    struct PostParams {
+        float sharpen;
+        float contrast;
+        float saturation;
+        float hdrBoost;
+        float edrHeadroom;
+        uint gammaMode; // 0 = gamma 2.2, 1 = sRGB, 2 = gamma 2.4
+        float pad0;
+        float pad1;
+    };
+
+    // Pass 1: 4:2:0 bi-planar Y'CbCr -> display-referred R'G'B' [0, 1] in rgba16Float.
+    // Uses BT.709 left-sited horizontal chroma sampling and exact BT.709 or BT.601 matrices.
     kernel void nv12ToRGB(texture2d<float, access::read> yT [[texture(0)]],
                           texture2d<float, access::sample> cT [[texture(1)]],
                           texture2d<float, access::write> o [[texture(2)]],
-                          constant float3 &prm [[buffer(0)]],
+                          constant ConvertParams &p [[buffer(0)]],
                           uint2 gid [[thread_position_in_grid]]) {
-        if (gid.x >= o.get_width() || gid.y >= o.get_height()) return;
+        uint w = o.get_width(), h = o.get_height();
+        if (gid.x >= w || gid.y >= h) return;
+
         constexpr sampler s(filter::linear, address::clamp_to_edge);
-        float sharp = prm.x, con = prm.y, sat = prm.z;
         float y = yT.read(gid).r;
-        if (sharp > 0.0) {
-            uint2 m = uint2(o.get_width() - 1, o.get_height() - 1);
-            float n = yT.read(uint2(gid.x, gid.y > 0 ? gid.y - 1 : 0)).r, so = yT.read(uint2(gid.x, min(gid.y + 1, m.y))).r;
-            float w = yT.read(uint2(gid.x > 0 ? gid.x - 1 : 0, gid.y)).r, e = yT.read(uint2(min(gid.x + 1, m.x), gid.y)).r;
-            float mn = min(y, min(min(n, so), min(w, e))), mx = max(y, max(max(n, so), max(w, e)));
-            float amp = sqrt(saturate(min(mn, 1.0 - mx) / max(mx, 1e-4)));
-            float k = -amp / mix(8.0, 5.0, sharp);
-            y = saturate((y + k * (n + so + w + e)) / (1.0 + 4.0 * k));
+
+        // Left-sited horizontal (MPEG-2 / BT.709 4:2:0), vertically centered between rows.
+        float u = (float(gid.x) * 0.5 + 0.5) / float(cT.get_width());
+        float v = (float(gid.y) + 0.5) / float(h);
+        float2 cbcr = cT.sample(s, float2(u, v)).rg;
+
+        if (p.fullRange != 0u) {
+            cbcr = cbcr - (128.0 / 255.0);
+        } else {
+            y = (y - 16.0 / 255.0) * (255.0 / 219.0);
+            cbcr = (cbcr - 128.0 / 255.0) * (255.0 / 224.0);
         }
-        y = (y - 16.0 / 255.0) * (255.0 / 219.0);
-        float2 uv = (float2(gid) + 0.5) / float2(o.get_width(), o.get_height());
-        float2 c = (cT.sample(s, uv).rg - 128.0 / 255.0) * (255.0 / 224.0);
-        float3 rgb = saturate(float3(y + 1.5748 * c.y, y - 0.1873 * c.x - 0.4681 * c.y, y + 1.8556 * c.x));
-        // Picture control, on the display-ready values. Contrast is an S-curve x + con * 2x(1-x)(2x-1): 0, 0.5 and 1
-        // stay where they are, mid-tone slope becomes 1 + con, monotonic for con < 0.5, so nothing clips.
-        if (con != 0.0) rgb = rgb + con * 2.0 * rgb * (1.0 - rgb) * (2.0 * rgb - 1.0);
-        if (sat != 1.0) { float l = dot(rgb, float3(0.2126, 0.7152, 0.0722)); rgb = l + (rgb - l) * sat; }
+
+        float3 rgb;
+        if (p.bt601 != 0u) {
+            // ITU-R BT.601
+            rgb = float3(
+                y + 1.4020 * cbcr.y,
+                y - 0.344136 * cbcr.x - 0.714136 * cbcr.y,
+                y + 1.7720 * cbcr.x
+            );
+        } else {
+            // ITU-R BT.709
+            rgb = float3(
+                y + 1.5748 * cbcr.y,
+                y - 0.187324 * cbcr.x - 0.468124 * cbcr.y,
+                y + 1.8556 * cbcr.x
+            );
+        }
         o.write(float4(saturate(rgb), 1.0), gid);
     }
 
-    // SDR (display-ready sRGB values) to HDR10: linear light, highlights expanded, BT.709 -> BT.2020, PQ,
-    // Y'CbCr BT.2020, 10-bit video range in the top bits of 16. One thread per 2x2 block (shared colour sample).
-    float toLinear(float c) { return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4); }
-    float pqEncode(float nits) {
-        float y = pow(max(nits, 0.0) / 10000.0, 0.1593017578125);
-        return pow((0.8359375 + 18.8515625 * y) / (1.0 + 18.6875 * y), 78.84375);
+    inline float srgbToLinear(float c) {
+        return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4);
     }
-    kernel void toHDR(texture2d<float, access::read> rgbT [[texture(0)]],
-                      texture2d<float, access::write> yT [[texture(1)]],
-                      texture2d<float, access::write> cT [[texture(2)]],
-                      constant float &boost [[buffer(0)]],
-                      uint2 gid [[thread_position_in_grid]]) {
-        uint2 o = gid * 2, last = uint2(rgbT.get_width() - 1, rgbT.get_height() - 1);
-        if (o.x > last.x || o.y > last.y) return;
-        const float3x3 to2020 = float3x3(float3(0.6274, 0.0691, 0.0164), float3(0.3293, 0.9195, 0.0880), float3(0.0433, 0.0114, 0.8956));
-        float2 cc = float2(0.0);
-        for (uint i = 0; i < 4; i++) {
-            uint2 p = min(o + uint2(i & 1, i >> 1), last);
-            float3 c = rgbT.read(p).rgb;
-            float3 lin = float3(toLinear(c.r), toLinear(c.g), toLinear(c.b));
-            float l = dot(lin, float3(0.2126, 0.7152, 0.0722));
-            float3 n = (to2020 * (lin * (1.0 + boost * l * l))) * 203.0;
-            float3 e = float3(pqEncode(n.r), pqEncode(n.g), pqEncode(n.b));
-            float y = dot(e, float3(0.2627, 0.6780, 0.0593));
-            yT.write(float4((64.0 + 876.0 * y) * 64.0 / 65535.0), p);
-            cc += float2((e.b - y) / 1.8814, (e.r - y) / 1.4746);
+
+    inline float3 decodeGamma(float3 c, uint mode) {
+        c = max(c, 0.0);
+        if (mode == 1u) {
+            return float3(srgbToLinear(c.r), srgbToLinear(c.g), srgbToLinear(c.b));
+        } else if (mode == 2u) {
+            return pow(c, float3(2.4));
         }
-        cc *= 0.25;
-        cT.write(float4((512.0 + 896.0 * cc) * 64.0 / 65535.0, 0.0, 0.0), gid);
+        // Default: pure gamma 2.2 (console / TV standard)
+        return pow(c, float3(2.2));
+    }
+
+    // Pass 3: Post-upscale CAS sharpening (in normalized [0,1] perceptual space), contrast S-curve,
+    // gamma decode to linear light, linear-light saturation, and smooth EDR highlight expansion.
+    kernel void postProcess(texture2d<float, access::read> src [[texture(0)]],
+                            texture2d<float, access::write> dst [[texture(1)]],
+                            constant PostParams &p [[buffer(0)]],
+                            uint2 gid [[thread_position_in_grid]]) {
+        uint w = dst.get_width(), h = dst.get_height();
+        if (gid.x >= w || gid.y >= h) return;
+
+        float3 c = src.read(gid).rgb;
+
+        // Post-upscale luminance-guided AMD CAS sharpening (on normalized [0,1] RGB, no color halos).
+        if (p.sharpen > 0.001) {
+            uint2 last = uint2(w - 1, h - 1);
+            float3 n = src.read(uint2(gid.x, gid.y > 0 ? gid.y - 1 : 0)).rgb;
+            float3 s = src.read(uint2(gid.x, min(gid.y + 1, last.y))).rgb;
+            float3 l = src.read(uint2(gid.x > 0 ? gid.x - 1 : 0, gid.y)).rgb;
+            float3 r = src.read(uint2(min(gid.x + 1, last.x), gid.y)).rgb;
+
+            const float3 lumaW = float3(0.2126, 0.7152, 0.0722);
+            float lc = dot(c, lumaW);
+            float ln = dot(n, lumaW), ls = dot(s, lumaW), ll = dot(l, lumaW), lr = dot(r, lumaW);
+
+            float mn = min(lc, min(min(ln, ls), min(ll, lr)));
+            float mx = max(lc, max(max(ln, ls), max(ll, lr)));
+            float amp = sqrt(saturate(min(mn, 1.0 - mx) / max(mx, 1e-4)));
+            float k = -amp / mix(8.0, 5.0, p.sharpen);
+            float lSharp = saturate((lc + k * (ln + ls + ll + lr)) / (1.0 + 4.0 * k));
+            // Apply the sharpened luminance delta while keeping chroma clean and bounded.
+            c = saturate(c + (lSharp - lc));
+        }
+
+        // Perceptual mid-tone contrast S-curve (black 0, mid 0.5, white 1 stay anchored).
+        if (p.contrast > 0.001) {
+            c = saturate(c + p.contrast * 2.0 * c * (1.0 - c) * (2.0 * c - 1.0));
+        }
+
+        // Decode to linear light for physically accurate saturation and EDR output.
+        float3 lin = decodeGamma(c, p.gammaMode);
+
+        // Linear-light saturation (Rec.709 luminance weights — hue-preserving).
+        if (abs(p.saturation - 1.0) > 0.001) {
+            float l = dot(lin, float3(0.2126, 0.7152, 0.0722));
+            lin = max(float3(0.0), l + (lin - l) * p.saturation);
+        }
+
+        // Smooth chromaticity-preserving EDR highlight expansion when display supports headroom > 1.
+        if (p.hdrBoost > 0.001 && p.edrHeadroom > 1.05) {
+            float l = dot(lin, float3(0.2126, 0.7152, 0.0722));
+            float maxBoost = max(0.0, p.edrHeadroom - 1.0);
+            float rawGain = 1.0 + p.hdrBoost * l * l;
+            // Soft knee so highlights roll smoothly into available display headroom without clipping.
+            float excess = rawGain - 1.0;
+            float knee = 1.0 + (excess * maxBoost) / (excess + maxBoost + 1e-4);
+            lin *= knee;
+        }
+
+        dst.write(float4(lin, 1.0), gid);
     }
     """
+
     init?() {
-        guard let d = MTLCreateSystemDefaultDevice(), let q = d.makeCommandQueue(), MTLFXSpatialScalerDescriptor.supportsDevice(d) else { return nil }
-        dev = d; queue = q
+        guard let d = MTLCreateSystemDefaultDevice(), let q = d.makeCommandQueue() else { return nil }
+        device = d
+        queue = q
         CVMetalTextureCacheCreate(nil, nil, d, nil, &cache)
-        guard let lib = try? d.makeLibrary(source: Upscaler.shader, options: nil), let f = lib.makeFunction(name: "nv12ToRGB"),
-              let ps = try? d.makeComputePipelineState(function: f) else { return nil }
-        convert = ps
-        toHDR = lib.makeFunction(name: "toHDR").flatMap { try? d.makeComputePipelineState(function: $0) }
+        guard let lib = try? d.makeLibrary(source: Upscaler.shader, options: nil),
+              let f1 = lib.makeFunction(name: "nv12ToRGB"),
+              let ps1 = try? d.makeComputePipelineState(function: f1),
+              let f2 = lib.makeFunction(name: "postProcess"),
+              let ps2 = try? d.makeComputePipelineState(function: f2) else { return nil }
+        convert = ps1
+        post = ps2
     }
+
     private func tex(_ pb: CVPixelBuffer, plane: Int, _ fmt: MTLPixelFormat, _ usage: MTLTextureUsage) -> (CVMetalTexture, MTLTexture)? {
         guard let cache else { return nil }
         var t: CVMetalTexture?
@@ -116,94 +254,161 @@ final class Upscaler {
         guard let t, let m = CVMetalTextureGetTexture(t) else { return nil }
         return (t, m)
     }
-    // Upscales every frame given, in one GPU submission. An entry is nil if that frame could not be done
-    // (the caller then shows it un-upscaled). With outW/outH not bigger than the frame: no scaling, same size out.
-    func run(_ srcs: [CVPixelBuffer], outW ow: Int, outH oh: Int) -> [CVPixelBuffer?] {
-        guard let first = srcs.first, let convert else { return srcs.map { _ in nil } }
+
+    private func detectRange(_ pb: CVPixelBuffer) -> Bool {
+        switch config.colorRange {
+        case .full: return true
+        case .limited: return false
+        case .auto:
+            let fmt = CVPixelBufferGetPixelFormatType(pb)
+            return fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                || fmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+        }
+    }
+
+    private func detectBT601(_ pb: CVPixelBuffer) -> Bool {
+        switch config.colorSpace {
+        case .bt601: return true
+        case .bt709: return false
+        case .auto:
+            if let att = CVBufferCopyAttachment(pb, kCVImageBufferYCbCrMatrixKey, nil) {
+                return CFEqual(att, kCVImageBufferYCbCrMatrix_ITU_R_601_4)
+            }
+            return false
+        }
+    }
+
+    /// Processes every frame in `srcs` in a single GPU submission, returning `.rgba16Float` extended-linear-sRGB
+    /// textures ready for `MetalDisplay`. When `upscale` is true and `outW > w && outH > h`, scales with MetalFX
+    /// before running post-upscale CAS and color/EDR grading.
+    func process(_ srcs: [CVPixelBuffer], outW ow: Int, outH oh: Int, upscale: Bool) -> [MTLTexture?] {
+        guard let first = srcs.first, let convert, let post else { return srcs.map { _ in nil } }
         let w = CVPixelBufferGetWidth(first), h = CVPixelBufferGetHeight(first)
-        let scaling = ow > w && oh > h, outW = scaling ? ow : w, outH = scaling ? oh : h
-        let k = "\(w)x\(h)>\(outW)x\(outH)"
+        let scaling = upscale && ow > w && oh > h && MTLFXSpatialScalerDescriptor.supportsDevice(device)
+        let outW = scaling ? ow : w, outH = scaling ? oh : h
+        let k = "\(w)x\(h)>\(outW)x\(outH):\(scaling ? 1 : 0)"
+
         if k != key {
-            scaler = nil; mids = []
+            scaler = nil
+            inRGB = []
+            scaledRGB = []
+            outPool = []
+            outPoolIndex = 0
+            scalerUsesHalf = true
             if scaling {
                 let d = MTLFXSpatialScalerDescriptor()
-                d.inputWidth = w; d.inputHeight = h; d.outputWidth = outW; d.outputHeight = outH
-                d.colorTextureFormat = .bgra8Unorm; d.outputTextureFormat = .bgra8Unorm; d.colorProcessingMode = .perceptual
-                scaler = d.makeSpatialScaler(device: dev)
+                d.inputWidth = w; d.inputHeight = h
+                d.outputWidth = outW; d.outputHeight = outH
+                d.colorTextureFormat = .rgba16Float
+                d.outputTextureFormat = .rgba16Float
+                d.colorProcessingMode = .perceptual
+                if let s = d.makeSpatialScaler(device: device) {
+                    scaler = s
+                } else {
+                    d.colorTextureFormat = .bgra8Unorm
+                    d.outputTextureFormat = .bgra8Unorm
+                    scaler = d.makeSpatialScaler(device: device)
+                    scalerUsesHalf = false
+                }
             }
-            var p: CVPixelBufferPool?
-            CVPixelBufferPoolCreate(nil, nil, [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-                kCVPixelBufferWidthKey as String: outW, kCVPixelBufferHeightKey as String: outH, kCVPixelBufferMetalCompatibilityKey as String: true,
-                kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()] as CFDictionary, &p)
-            outPool = p; key = k
-            var hp: CVPixelBufferPool?
-            CVPixelBufferPoolCreate(nil, nil, [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
-                kCVPixelBufferWidthKey as String: outW, kCVPixelBufferHeightKey as String: outH, kCVPixelBufferMetalCompatibilityKey as String: true,
-                kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()] as CFDictionary, &hp)
-            hdrPool = hp; hdrRGB = []
+            // Ring of 8 output textures: plenty for 3-4 queued/displayed frames + batch of up to 4.
+            let otd = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: outW, height: outH, mipmapped: false)
+            otd.usage = [.shaderWrite, .shaderRead]
+            otd.storageMode = .private
+            for _ in 0..<8 {
+                if let t = device.makeTexture(descriptor: otd) { outPool.append(t) }
+            }
+            key = k
         }
-        guard let outPool, !scaling || scaler != nil else { return srcs.map { _ in nil } }
-        let hdr = hdrBoost > 0 && toHDR != nil && hdrPool != nil
-        while hdr, hdrRGB.count < srcs.count {       // HDR: the SDR result goes here first, then into HDR10
-            let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: outW, height: outH, mipmapped: false)
-            td.usage = [.shaderWrite, .shaderRead, .renderTarget]; td.storageMode = .private
-            if let s = scaler { td.usage.formUnion(s.outputTextureUsage) }
-            guard let t = dev.makeTexture(descriptor: td) else { return srcs.map { _ in nil } }
-            hdrRGB.append(t)
+
+        guard outPool.count >= max(4, srcs.count) else { return srcs.map { _ in nil } }
+        let activeScaler = scaling ? scaler : nil
+        let midFmt: MTLPixelFormat = (activeScaler != nil && !scalerUsesHalf) ? .bgra8Unorm : .rgba16Float
+
+        while inRGB.count < srcs.count {
+            let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: midFmt, width: w, height: h, mipmapped: false)
+            td.usage = [.shaderWrite, .shaderRead]
+            if let s = activeScaler { td.usage.formUnion(s.colorTextureUsage) }
+            td.storageMode = .private
+            guard let t = device.makeTexture(descriptor: td) else { return srcs.map { _ in nil } }
+            inRGB.append(t)
         }
-        while let scaler, mids.count < srcs.count {   // one intermediate RGB texture per frame in the batch
-            let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false)
-            td.usage = [.shaderWrite, .shaderRead, scaler.colorTextureUsage]; td.storageMode = .private
-            guard let t = dev.makeTexture(descriptor: td) else { return srcs.map { _ in nil } }
-            mids.append(t)
+        while activeScaler != nil, scaledRGB.count < srcs.count {
+            let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: midFmt, width: outW, height: outH, mipmapped: false)
+            td.usage = [.shaderWrite, .shaderRead, activeScaler!.outputTextureUsage]
+            td.storageMode = .private
+            guard let t = device.makeTexture(descriptor: td) else { return srcs.map { _ in nil } }
+            scaledRGB.append(t)
         }
-        var outs: [CVPixelBuffer?] = [], keep: [CVMetalTexture] = [], last: MTLCommandBuffer?
+
+        var outs: [MTLTexture?] = []
+        var keep: [CVMetalTexture] = []
+        var last: MTLCommandBuffer?
+
+        let cfg = config
         for (i, src) in srcs.enumerated() {
-            var ob: CVPixelBuffer?; CVPixelBufferPoolCreatePixelBuffer(nil, hdr ? hdrPool! : outPool, &ob)
-            guard let out = ob, CVPixelBufferGetWidth(src) == w, CVPixelBufferGetHeight(src) == h,
-                  let (k1, yT) = tex(src, plane: 0, .r8Unorm, .shaderRead), let (k2, cT) = tex(src, plane: 1, .rg8Unorm, .shaderRead),
-                  let cb = queue.makeCommandBuffer(), let enc = cb.makeComputeCommandEncoder() else { outs.append(nil); continue }
+            guard CVPixelBufferGetWidth(src) == w, CVPixelBufferGetHeight(src) == h,
+                  let (k1, yT) = tex(src, plane: 0, .r8Unorm, .shaderRead),
+                  let (k2, cT) = tex(src, plane: 1, .rg8Unorm, .shaderRead),
+                  let cb = queue.makeCommandBuffer(),
+                  let enc1 = cb.makeComputeCommandEncoder() else { outs.append(nil); continue }
             keep += [k1, k2]
-            // Where the SDR picture lands: the output itself, or (HDR) a texture the HDR pass reads.
-            let oT: MTLTexture
-            if hdr { oT = hdrRGB[i] } else {
-                guard let (k3, t) = tex(out, plane: 0, .bgra8Unorm, scaler?.outputTextureUsage ?? [.shaderWrite]) else { enc.endEncoding(); outs.append(nil); continue }
-                keep.append(k3); oT = t
-            }
-            enc.setComputePipelineState(convert)
-            enc.setTexture(yT, index: 0); enc.setTexture(cT, index: 1); enc.setTexture(scaling ? mids[i] : oT, index: 2)
-            var prm = SIMD4<Float>(scaling ? sharpen : 0, contrast, saturation, 0)    // float3 in the shader: 16 bytes
-            enc.setBytes(&prm, length: MemoryLayout<SIMD4<Float>>.size, index: 0)
-            let tw = convert.threadExecutionWidth, th = max(1, convert.maxTotalThreadsPerThreadgroup / tw)
-            enc.dispatchThreadgroups(MTLSize(width: (w + tw - 1) / tw, height: (h + th - 1) / th, depth: 1), threadsPerThreadgroup: MTLSize(width: tw, height: th, depth: 1))
-            enc.endEncoding()
-            if let scaler {
-                scaler.colorTexture = mids[i]; scaler.outputTexture = oT
-                scaler.inputContentWidth = w; scaler.inputContentHeight = h
-                scaler.encode(commandBuffer: cb)
-            }
-            if hdr, let toHDR, let (k4, hy) = tex(out, plane: 0, .r16Unorm, .shaderWrite), let (k5, hc) = tex(out, plane: 1, .rg16Unorm, .shaderWrite),
-               let e2 = cb.makeComputeCommandEncoder() {
-                keep += [k4, k5]
-                e2.setComputePipelineState(toHDR)
-                e2.setTexture(oT, index: 0); e2.setTexture(hy, index: 1); e2.setTexture(hc, index: 2)
-                var b = hdrBoost; e2.setBytes(&b, length: MemoryLayout<Float>.size, index: 0)
-                let tw = toHDR.threadExecutionWidth, th = max(1, toHDR.maxTotalThreadsPerThreadgroup / tw)
-                e2.dispatchThreadgroups(MTLSize(width: (outW / 2 + tw - 1) / tw, height: (outH / 2 + th - 1) / th, depth: 1), threadsPerThreadgroup: MTLSize(width: tw, height: th, depth: 1))
-                e2.endEncoding()
-                CVBufferSetAttachment(out, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_2020, .shouldPropagate)
-                CVBufferSetAttachment(out, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_2020, .shouldPropagate)
-                CVBufferSetAttachment(out, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ, .shouldPropagate)
-            } else if hdr {
-                cb.commit(); outs.append(nil); continue
+
+            let outTex = outPool[outPoolIndex]
+            outPoolIndex = (outPoolIndex + 1) % outPool.count
+
+            // Pass 1: NV12 -> RGB (display-referred [0,1] in rgba16Float)
+            var cp = ConvertParams(fullRange: detectRange(src) ? 1 : 0, bt601: detectBT601(src) ? 1 : 0)
+            enc1.setComputePipelineState(convert)
+            enc1.setTexture(yT, index: 0)
+            enc1.setTexture(cT, index: 1)
+            enc1.setTexture(inRGB[i], index: 2)
+            enc1.setBytes(&cp, length: MemoryLayout<ConvertParams>.size, index: 0)
+            let tw1 = convert.threadExecutionWidth, th1 = max(1, convert.maxTotalThreadsPerThreadgroup / tw1)
+            enc1.dispatchThreadgroups(MTLSize(width: (w + tw1 - 1) / tw1, height: (h + th1 - 1) / th1, depth: 1),
+                                      threadsPerThreadgroup: MTLSize(width: tw1, height: th1, depth: 1))
+            enc1.endEncoding()
+
+            // Pass 2: MetalFX spatial upscale (if active)
+            let postInput: MTLTexture
+            if let s = activeScaler {
+                s.colorTexture = inRGB[i]
+                s.outputTexture = scaledRGB[i]
+                s.inputContentWidth = w
+                s.inputContentHeight = h
+                s.encode(commandBuffer: cb)
+                postInput = scaledRGB[i]
             } else {
-                CVBufferSetAttachment(out, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
-                CVBufferSetAttachment(out, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_sRGB, .shouldPropagate)   // see tagVideo
+                postInput = inRGB[i]
             }
-            cb.commit(); last = cb
-            outs.append(out)
+
+            // Pass 3: Post-upscale CAS, contrast, gamma decode, linear saturation, EDR highlight roll-off
+            if let enc2 = cb.makeComputeCommandEncoder() {
+                var pp = PostParams(
+                    sharpen: cfg.sharpen,
+                    contrast: cfg.contrast,
+                    saturation: cfg.saturation,
+                    hdrBoost: cfg.hdrBoost,
+                    edrHeadroom: cfg.edrHeadroom,
+                    gammaMode: UInt32(cfg.gammaMode.rawValue)
+                )
+                enc2.setComputePipelineState(post)
+                enc2.setTexture(postInput, index: 0)
+                enc2.setTexture(outTex, index: 1)
+                enc2.setBytes(&pp, length: MemoryLayout<PostParams>.size, index: 0)
+                let tw2 = post.threadExecutionWidth, th2 = max(1, post.maxTotalThreadsPerThreadgroup / tw2)
+                enc2.dispatchThreadgroups(MTLSize(width: (outW + tw2 - 1) / tw2, height: (outH + th2 - 1) / th2, depth: 1),
+                                          threadsPerThreadgroup: MTLSize(width: tw2, height: th2, depth: 1))
+                enc2.endEncoding()
+            } else {
+                cb.commit(); outs.append(nil); continue
+            }
+
+            cb.commit()
+            last = cb
+            outs.append(outTex)
         }
-        last?.waitUntilCompleted()                 // the queue runs in order, so waiting on the last one covers them all
+        last?.waitUntilCompleted()
         if last?.error != nil { return srcs.map { _ in nil } }
         _ = keep
         return outs

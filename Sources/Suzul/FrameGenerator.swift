@@ -117,6 +117,9 @@ final class FrameGenerator {
     func copy(_ src: CVPixelBuffer) -> CVPixelBuffer? {
         guard let dst = newSourceBuffer() else { return nil }
         Self.copyRect(from: src, 0, 0, to: dst, 0, 0, width: min(CVPixelBufferGetWidth(src), width), height: min(CVPixelBufferGetHeight(src), height))
+        if let m = CVBufferCopyAttachment(src, kCVImageBufferYCbCrMatrixKey, nil) {
+            CVBufferSetAttachment(dst, kCVImageBufferYCbCrMatrixKey, m, .shouldPropagate)
+        }
         return dst
     }
 
@@ -147,7 +150,123 @@ final class FrameGenerator {
         for (t, _, _, o) in parts {
             Self.copyRect(from: o, t.x0 - t.x, t.y0 - t.y, to: out, t.x0, t.y0, width: t.x1 - t.x0, height: t.y1 - t.y0)
         }
+        // Smoothly feather the 32 px overlap band across both tile seams so moving objects never show a hard tear line.
+        if parts.count == 4 {
+            let midX = tiles[0].x1, midY = tiles[0].y1
+            Self.blendSeams(tl: parts[0].3, tr: parts[1].3, bl: parts[2].3, br: parts[3].3,
+                            into: out, midX: midX, midY: midY, rx: tiles[1].x, by: tiles[2].y,
+                            width: width, height: height, feather: min(16, Self.tileMargin / 2))
+        }
         return ([out], hostNow() - t0)
+    }
+
+    /// Feathers the 2x2 tile overlap across a `2 * feather` pixel band centered on `(midX, midY)` in both Y and CbCr.
+    /// `rx` is the right tiles' left X in frame coords (`w - tileW`), `by` is the bottom tiles' top Y (`h - tileH`).
+    private static func blendSeams(tl: CVPixelBuffer, tr: CVPixelBuffer, bl: CVPixelBuffer, br: CVPixelBuffer,
+                                   into out: CVPixelBuffer, midX: Int, midY: Int, rx: Int, by: Int,
+                                   width w: Int, height h: Int, feather f: Int) {
+        guard f > 0, midX >= f, midX + f <= w, midY >= f, midY + f <= h else { return }
+        let bufs = [tl, tr, bl, br]
+        bufs.forEach { CVPixelBufferLockBaseAddress($0, .readOnly) }
+        CVPixelBufferLockBaseAddress(out, [])
+        defer {
+            bufs.forEach { CVPixelBufferUnlockBaseAddress($0, .readOnly) }
+            CVPixelBufferUnlockBaseAddress(out, [])
+        }
+        func plane(_ b: CVPixelBuffer, _ p: Int) -> (UnsafeMutablePointer<UInt8>, Int)? {
+            guard let ptr = CVPixelBufferGetBaseAddressOfPlane(b, p) else { return nil }
+            return (ptr.assumingMemoryBound(to: UInt8.self), CVPixelBufferGetBytesPerRowOfPlane(b, p))
+        }
+
+        // Plane 0: Luma (1 byte/pixel)
+        if let (tly, tls) = plane(tl, 0), let (try_, trs) = plane(tr, 0),
+           let (bly, bls) = plane(bl, 0), let (bry, brs) = plane(br, 0),
+           let (oy, os) = plane(out, 0) {
+            let band = 2 * f
+            let x0 = midX - f, x1 = midX + f
+            let y0 = midY - f, y1 = midY + f
+
+            // Vertical seam (left <-> right) across full height (outside the center cross we write directly).
+            for y in 0..<h {
+                let isTop = y < midY
+                let lRow = isTop ? (tly + y * tls) : (bly + (y - by) * bls)
+                let rRow = isTop ? (try_ + y * trs) : (bry + (y - by) * brs)
+                let oRow = oy + y * os
+                for x in x0..<x1 {
+                    let a = x - x0 + 1
+                    let lv = Int(lRow[x]), rv = Int(rRow[x - rx])
+                    oRow[x] = UInt8((lv * (band - a) + rv * a + f) / band)
+                }
+            }
+            // Horizontal seam (top <-> bottom) across full width, including smooth bilinear blend at the center cross.
+            for y in y0..<y1 {
+                let b = y - y0 + 1
+                let invB = band - b
+                let tlRow = tly + y * tls, trRow = try_ + y * trs
+                let blRow = bly + (y - by) * bls, brRow = bry + (y - by) * brs
+                let oRow = oy + y * os
+                for x in 0..<w {
+                    let topV: Int, botV: Int
+                    if x < x0 {
+                        topV = Int(tlRow[x]); botV = Int(blRow[x])
+                    } else if x >= x1 {
+                        topV = Int(trRow[x - rx]); botV = Int(brRow[x - rx])
+                    } else {
+                        let a = x - x0 + 1, invA = band - a
+                        topV = (Int(tlRow[x]) * invA + Int(trRow[x - rx]) * a + f) / band
+                        botV = (Int(blRow[x]) * invA + Int(brRow[x - rx]) * a + f) / band
+                    }
+                    oRow[x] = UInt8((topV * invB + botV * b + f) / band)
+                }
+            }
+        }
+
+        // Plane 1: Interleaved CbCr (half width in pairs, half height; 2 bytes per chroma sample).
+        if let (tlc, tls) = plane(tl, 1), let (trc, trs) = plane(tr, 1),
+           let (blc, bls) = plane(bl, 1), let (brc, brs) = plane(br, 1),
+           let (oc, os) = plane(out, 1) {
+            let cf = max(1, f / 2)
+            let band = 2 * cf
+            let cmidX = midX / 2, cmidY = midY / 2, crx = rx / 2, cby = by / 2
+            let cw = w / 2, ch = h / 2
+            let cx0 = cmidX - cf, cx1 = cmidX + cf
+            let cy0 = cmidY - cf, cy1 = cmidY + cf
+
+            for y in 0..<ch {
+                let isTop = y < cmidY
+                let lRow = isTop ? (tlc + y * tls) : (blc + (y - cby) * bls)
+                let rRow = isTop ? (trc + y * trs) : (brc + (y - cby) * brs)
+                let oRow = oc + y * os
+                for x in cx0..<cx1 {
+                    let a = x - cx0 + 1, invA = band - a
+                    let lx = x * 2, rx2 = (x - crx) * 2
+                    oRow[lx]     = UInt8((Int(lRow[lx])     * invA + Int(rRow[rx2])     * a + cf) / band)
+                    oRow[lx + 1] = UInt8((Int(lRow[lx + 1]) * invA + Int(rRow[rx2 + 1]) * a + cf) / band)
+                }
+            }
+            for y in cy0..<cy1 {
+                let b = y - cy0 + 1, invB = band - b
+                let tlRow = tlc + y * tls, trRow = trc + y * trs
+                let blRow = blc + (y - cby) * bls, brRow = brc + (y - cby) * brs
+                let oRow = oc + y * os
+                for x in 0..<cw {
+                    let lx = x * 2, rx2 = (x - crx) * 2
+                    for chIdx in 0..<2 {
+                        let topV: Int, botV: Int
+                        if x < cx0 {
+                            topV = Int(tlRow[lx + chIdx]); botV = Int(blRow[lx + chIdx])
+                        } else if x >= cx1 {
+                            topV = Int(trRow[rx2 + chIdx]); botV = Int(brRow[rx2 + chIdx])
+                        } else {
+                            let a = x - cx0 + 1, invA = band - a
+                            topV = (Int(tlRow[lx + chIdx]) * invA + Int(trRow[rx2 + chIdx]) * a + cf) / band
+                            botV = (Int(blRow[lx + chIdx]) * invA + Int(brRow[rx2 + chIdx]) * a + cf) / band
+                        }
+                        oRow[lx + chIdx] = UInt8((topV * invB + botV * b + cf) / band)
+                    }
+                }
+            }
+        }
     }
 
     private static func params(_ prev: CVPixelBuffer, _ tPrev: Double, _ cur: CVPixelBuffer, _ tCur: Double, _ out: [CVPixelBuffer]) -> VTLowLatencyFrameInterpolationParameters? {

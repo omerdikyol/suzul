@@ -8,7 +8,6 @@ import SwiftUI
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenuDelegate {
     private let options: Options
     private var window: NSWindow!
-    private let layer = AVSampleBufferDisplayLayer()
     private var engine: Engine!
     private var card: CardSource?
     private var activeDevice: AVCaptureDevice?
@@ -35,13 +34,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     private var logHandle: FileHandle?
     private var statsTimer: Timer?, layoutTimer: Timer?
-    private var link: CADisplayLink?
     private let sourceMenu = NSMenu(title: "Source")
     private let defaults = UserDefaults.standard
 
     private enum Key {
-        static let gen = "frameGeneration", upscale = "upscaler", sharpen = "sharpen", sharpenLevel = "sharpenLevel", contrast = "contrastLevel", colour = "colourLevel", hdr = "hdrLevel", fps120 = "fps120", volume = "volume", hud = "hudProtection", muted = "muted", turbo = "turbo", even = "evenPacing", display = "showDisplay", detail = "detailedStats", device = "deviceID", hudLow = "hudShowLow", hudCorner = "hudCorner", setupDone = "setupDone", onboarding = "showOnboarding", autoUpdate = "checkForUpdates", lastUpdateCheck = "lastUpdateCheck", knownUpdate = "knownUpdate"
-        static let all = [gen, upscale, sharpen, sharpenLevel, contrast, colour, hdr, fps120, volume, hud, muted, turbo, even, display, detail, device, hudLow, hudCorner, setupDone]
+        static let gen = "frameGeneration", upscale = "upscaler", sharpen = "sharpen", sharpenLevel = "sharpenLevel", contrast = "contrastLevel", colour = "colourLevel", hdr = "hdrLevel", colorRange = "colorRange", colorSpace = "colorSpace", gammaMode = "gammaMode", cadence = "cadenceMode", fps120 = "fps120", volume = "volume", hud = "hudProtection", muted = "muted", turbo = "turbo", even = "evenPacing", display = "showDisplay", detail = "detailedStats", device = "deviceID", hudLow = "hudShowLow", hudCorner = "hudCorner", setupDone = "setupDone", onboarding = "showOnboarding", autoUpdate = "checkForUpdates", lastUpdateCheck = "lastUpdateCheck", knownUpdate = "knownUpdate"
+        static let all = [gen, upscale, sharpen, sharpenLevel, contrast, colour, hdr, colorRange, colorSpace, gammaMode, cadence, fps120, volume, hud, muted, turbo, even, display, detail, device, hudLow, hudCorner, setupDone]
     }
     private static let noCard = "No capture card found.\n\nPlug in a USB HDMI capture card. It will start by itself."
 
@@ -51,6 +49,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     func applicationDidFinishLaunching(_ n: Notification) {
         openLog()
+        engine = Engine()
         buildWindow()
         buildMenus()
 
@@ -59,14 +58,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             for k in Key.all where defaults.object(forKey: k) == nil { if let v = old.object(forKey: k) { defaults.set(v, forKey: k) } }
             defaults.set(true, forKey: "importedOldSettings")
         }
-        defaults.register(defaults: [Key.gen: true, Key.upscale: true, Key.sharpen: true, Key.sharpenLevel: 2, Key.contrast: 0, Key.colour: 0, Key.hdr: 0, Key.fps120: false, Key.volume: 1.0, Key.hud: true, Key.muted: false, Key.turbo: true, Key.even: true, Key.display: true, Key.detail: false, Key.hudLow: true, Key.hudCorner: 0, Key.autoUpdate: true])
-        engine = Engine(layer: layer)
+        defaults.register(defaults: [Key.gen: true, Key.upscale: true, Key.sharpen: true, Key.sharpenLevel: 2, Key.contrast: 0, Key.colour: 0, Key.hdr: 0, Key.colorRange: 0, Key.colorSpace: 0, Key.gammaMode: 0, Key.cadence: 0, Key.fps120: false, Key.volume: 1.0, Key.hud: true, Key.muted: false, Key.turbo: true, Key.even: true, Key.display: true, Key.detail: false, Key.hudLow: true, Key.hudCorner: 0, Key.autoUpdate: true])
         engine.genOn = defaults.bool(forKey: Key.gen) && !options.has("--no-gen")
         engine.upscaleOn = defaults.bool(forKey: Key.upscale) && !options.has("--no-upscale")
         engine.turbo = defaults.bool(forKey: Key.turbo) && !options.has("--no-turbo")
         // Sharpening used to be on/off: keep "off" from older versions.
         if defaults.object(forKey: Key.sharpenLevel) == nil, !defaults.bool(forKey: Key.sharpen) { defaults.set(0, forKey: Key.sharpenLevel) }
         applyPicture()
+        engine.cadenceMode = RepeatDetector.CadenceMode(rawValue: level(Key.cadence, 2)) ?? .auto
         engine.stillGuardOn = defaults.bool(forKey: Key.hud)
         engine.generator.framesBetween = defaults.bool(forKey: Key.fps120) || options.has("--120fps") ? 3 : 1
         engine.generator.allowTiles = !options.has("--no-tiles")
@@ -103,7 +102,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in self?.checkForUpdate(manual: false) }
     }
 
-    func applicationWillTerminate(_ n: Notification) { engine?.stop() }
+    func applicationWillTerminate(_ n: Notification) { engine?.stop(); engine?.display?.stop() }
     func applicationShouldTerminateAfterLastWindowClosed(_ s: NSApplication) -> Bool { true }
 
     private func openLog() {
@@ -148,10 +147,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         v.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(v)
         gameView = v
-        // Keep the picture's shape: a 16:9 picture in a differently shaped area gets thin black bars.
-        layer.videoGravity = .resizeAspect; layer.frame = v.bounds
-        layer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
-        v.layer?.addSublayer(layer)
+        // Direct 16-bit float CAMetalLayer with vsync-paced CADisplayLink (replaces AVSampleBufferDisplayLayer).
+        engine.display?.attach(to: v)
 
         message.font = .systemFont(ofSize: 18, weight: .medium)
         message.textColor = .white; message.alignment = .center
@@ -195,14 +192,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         setMaximizeLook()
         NotificationCenter.default.addObserver(self, selector: #selector(leftFullScreen), name: NSWindow.didExitFullScreenNotification, object: w)
         startDrawerTimer()
-
-        // Asks the display for 120 Hz where it has it, so a frame handed over is shown within about 8 ms.
-        let dl = v.displayLink(target: self, selector: #selector(displayTick(_:)))
-        dl.preferredFrameRateRange = CAFrameRateRange(minimum: 120, maximum: 120, preferred: 120)
-        dl.add(to: .main, forMode: .common)
-        link = dl
     }
-    @objc private func displayTick(_ l: CADisplayLink) {}
 
     private func showMessage(_ s: String?) {
         message.stringValue = s ?? ""
@@ -329,7 +319,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     /// Aims the upscaler at the largest box of the picture's shape that fits the window, in real pixels.
     @objc private func updateOutputSize() {
-        guard let v = gameView, engine.height > 0 else { return }
+        guard let v = gameView else { return }
+        engine.display?.updateDrawableSize(for: v)
+        applyPicture()
+        guard engine.height > 0 else { return }
         let sc = window.screen?.backingScaleFactor ?? 2
         let aspect = CGFloat(engine.width) / CGFloat(engine.height)
         let w = min(v.bounds.width, v.bounds.height * aspect)
@@ -447,8 +440,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         m.frameTimes = engine.recentFrameTimes(180)
         m.ticks = engine.recentCadence().map { DrawerModel.Tick(at: $0.at, real: $0.real) }; m.tickNow = hostNow()
         m.frameGen = engine.genOn; m.fps120 = engine.generator.framesBetween == 3; m.hudProtection = engine.stillGuardOn
+        m.cadence = level(Key.cadence, 2)
         m.fastGen = engine.turbo; m.evenPacing = engine.evenPacing; m.upscaler = engine.upscaleOn
         m.sharpen = level(Key.sharpenLevel, 4); m.contrast = level(Key.contrast, 3); m.colour = level(Key.colour, 3); m.hdr = level(Key.hdr, 3)
+        m.colorRange = level(Key.colorRange, 3); m.colorSpace = level(Key.colorSpace, 3); m.gammaMode = level(Key.gammaMode, 3)
         m.muted = muted; m.volume = volumeLevel
         m.showCounter = hud.visible; m.showLow = hud.showLow; m.showDetail = hud.detailed; m.corner = hud.corner
         m.device = activeDevice?.uniqueID ?? ""
@@ -471,6 +466,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         case .frameGen(let b): if engine.genOn != b { toggleGen() }
         case .fps120(let b): if (engine.generator.framesBetween == 3) != b { toggle120() }
         case .hudProtection(let b): if engine.stillGuardOn != b { toggleHud() }
+        case .cadence(let n):
+            defaults.set(n, forKey: Key.cadence)
+            engine.cadenceMode = RepeatDetector.CadenceMode(rawValue: n) ?? .auto
+            hud.say("Cadence: \(engine.cadenceMode.label)")
         case .fastGen(let b): if engine.turbo != b { toggleTurbo() }
         case .evenPacing(let b): if engine.evenPacing != b { togglePacing() }
         case .upscaler(let b): if engine.upscaleOn != b { toggleUpscale() }
@@ -478,6 +477,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         case .contrast(let n): defaults.set(n, forKey: Key.contrast); applyPicture()
         case .colour(let n): defaults.set(n, forKey: Key.colour); applyPicture()
         case .hdr(let n): defaults.set(n, forKey: Key.hdr); applyPicture()
+        case .colorRange(let n): defaults.set(n, forKey: Key.colorRange); applyPicture()
+        case .colorSpace(let n): defaults.set(n, forKey: Key.colorSpace); applyPicture()
+        case .gammaMode(let n): defaults.set(n, forKey: Key.gammaMode); applyPicture()
         case .muted(let b): if muted != b { toggleSound() }
         case .volume(let v): defaults.set(v, forKey: Key.volume); defaults.set(false, forKey: Key.muted); applyVolume()
         case .showCounter(let b): if hud.visible != b { toggleDisplay() }
@@ -515,13 +517,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private static let colourLevels: [(String, Float)] = [("Normal", 1), ("More", 1.15), ("Much More", 1.3)]
     /// HDR highlight expansion: white at about 600 nits (On) or 1000 nits (Strong). See Upscaler.hdrBoost.
     private static let hdrLevels: [(String, Float)] = [("Off", 0), ("On", 2), ("Strong", 4)]
+    private static let rangeLevels: [(String, PictureConfig.ColorRange)] = [("Auto", .auto), ("Limited (16–235)", .limited), ("Full (0–255)", .full)]
+    private static let spaceLevels: [(String, PictureConfig.ColorSpace)] = [("Auto", .auto), ("BT.709", .bt709), ("BT.601", .bt601)]
+    private static let gammaLevels: [(String, PictureConfig.GammaMode)] = [("2.2 (TV)", .gamma22), ("sRGB", .srgb), ("2.4 (Dark Room)", .gamma24)]
     private func level(_ key: String, _ count: Int) -> Int { min(max(defaults.integer(forKey: key), 0), count - 1) }
     private func applyPicture() {
-        engine.sharpen = Self.sharpenLevels[level(Key.sharpenLevel, 4)].1
-        engine.contrast = Self.contrastLevels[level(Key.contrast, 3)].1
-        engine.saturation = Self.colourLevels[level(Key.colour, 3)].1
-        engine.hdrBoost = Self.hdrLevels[level(Key.hdr, 3)].1
+        var cfg = PictureConfig()
+        cfg.sharpen = Self.sharpenLevels[level(Key.sharpenLevel, 4)].1
+        cfg.contrast = Self.contrastLevels[level(Key.contrast, 3)].1
+        cfg.saturation = Self.colourLevels[level(Key.colour, 3)].1
+        cfg.hdrBoost = Self.hdrLevels[level(Key.hdr, 3)].1
+        cfg.colorRange = Self.rangeLevels[level(Key.colorRange, 3)].1
+        cfg.colorSpace = Self.spaceLevels[level(Key.colorSpace, 3)].1
+        cfg.gammaMode = Self.gammaLevels[level(Key.gammaMode, 3)].1
+        cfg.edrHeadroom = Float(window?.screen?.maximumExtendedDynamicRangeColorComponentValue ?? 1.0)
+        engine.pictureConfig = cfg
     }
+    @objc private func setColorRange(_ i: NSMenuItem) { defaults.set(i.tag, forKey: Key.colorRange); applyPicture(); hud.say("Range: \(Self.rangeLevels[i.tag].0)") }
+    @objc private func setColorSpace(_ i: NSMenuItem) { defaults.set(i.tag, forKey: Key.colorSpace); applyPicture(); hud.say("Colour space: \(Self.spaceLevels[i.tag].0)") }
+    @objc private func setGammaMode(_ i: NSMenuItem) { defaults.set(i.tag, forKey: Key.gammaMode); applyPicture(); hud.say("Gamma: \(Self.gammaLevels[i.tag].0)") }
     @objc private func toggleSharpen() {     // K: next sharpening level
         let n = (level(Key.sharpenLevel, 4) + 1) % 4
         defaults.set(n, forKey: Key.sharpenLevel); applyPicture(); hud.say("Sharpening: \(Self.sharpenLevels[n].0)")
@@ -686,7 +700,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 let i = NSMenuItem(title: "    " + l.0, action: action, keyEquivalent: ""); i.tag = n; i.target = self; pic.addItem(i)
             }
         }
-        choices("Sharpening (when upscaling)", Self.sharpenLevels, #selector(setSharpen(_:)))
+        choices("Sharpening", Self.sharpenLevels, #selector(setSharpen(_:)))
         pic.addItem(.separator())
         choices("Contrast", Self.contrastLevels, #selector(setContrast(_:)))
         pic.addItem(.separator())
@@ -694,6 +708,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         pic.addItem(.separator())
         choices("HDR (on an HDR screen)", Self.hdrLevels, #selector(setHDR(_:)))
         item(pic, "Next HDR Level", #selector(nextHDR), "d", target: self)
+        pic.addItem(.separator())
+        func choicesNamed(_ title: String, _ names: [String], _ action: Selector) {
+            let head = NSMenuItem(title: title, action: nil, keyEquivalent: ""); head.isEnabled = false; pic.addItem(head)
+            for (n, name) in names.enumerated() {
+                let i = NSMenuItem(title: "    " + name, action: action, keyEquivalent: ""); i.tag = n; i.target = self; pic.addItem(i)
+            }
+        }
+        choicesNamed("Range", Self.rangeLevels.map(\.0), #selector(setColorRange(_:)))
+        pic.addItem(.separator())
+        choicesNamed("Colour Space", Self.spaceLevels.map(\.0), #selector(setColorSpace(_:)))
+        pic.addItem(.separator())
+        choicesNamed("Gamma", Self.gammaLevels.map(\.0), #selector(setGammaMode(_:)))
         add(pic)
 
         // Things nobody needs while playing: they exist for diagnosing problems and for experiments.
@@ -739,6 +765,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         case #selector(setContrast(_:)): item.state = item.tag == level(Key.contrast, 3) ? .on : .off
         case #selector(setHDR(_:)): item.state = item.tag == level(Key.hdr, 3) ? .on : .off
         case #selector(setColour(_:)): item.state = item.tag == level(Key.colour, 3) ? .on : .off
+        case #selector(setColorRange(_:)): item.state = item.tag == level(Key.colorRange, 3) ? .on : .off
+        case #selector(setColorSpace(_:)): item.state = item.tag == level(Key.colorSpace, 3) ? .on : .off
+        case #selector(setGammaMode(_:)): item.state = item.tag == level(Key.gammaMode, 3) ? .on : .off
         case #selector(toggleHud): item.state = engine.stillGuardOn ? .on : .off
         case #selector(toggle120): item.state = engine.generator.framesBetween == 3 ? .on : .off
         case #selector(toggleTurbo): item.state = engine.turbo ? .on : .off

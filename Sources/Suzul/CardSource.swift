@@ -43,17 +43,16 @@ final class CardSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         }
     }
 
-    /// Picks the card's mode: 60 fps first, then uncompressed (compressed modes add delay and lose quality),
-    /// then 1080p, then the "420v" pixel layout.
-    ///
-    /// "420v" is the layout the interpolator reads, so nothing is converted on the way in. On the card this was
-    /// developed with, "420v" and "yuvs" (4:2:2) measured the same hand-off time and delay over two minutes each.
+    /// Picks the card's mode: 60 fps uncompressed 1080p first, then 60 fps uncompressed 720p,
+    /// avoiding compressed MJPEG whenever an uncompressed 60 fps mode is available (MJPEG degrades
+    /// colour/detail and adds frame-to-frame noise that hurts repeat detection).
     static func bestFormat(for device: AVCaptureDevice) -> Format? {
         func score(_ f: Format) -> Int {
-            var s = (f.fps >= 59 ? 1000 : Int(f.fps)) + (f.compressed ? 0 : 100)
-            s += f.height == 1080 ? 50 : (f.height == 720 ? 30 : 0)
+            var s = (f.fps >= 59 ? 1000 : Int(f.fps)) + (f.compressed ? 0 : 300)
+            s += f.height == 1080 ? 80 : (f.height == 720 ? 30 : 0)
             if f.height > 1080 { s -= 40 }
-            if f.subtype == "420v" { s += 20 }
+            if f.subtype == "420v" || f.subtype == "420f" { s += 15 }
+            else if f.subtype == "yuvs" || f.subtype == "2vuy" { s += 10 }
             return s
         }
         var best: Format?
