@@ -14,16 +14,27 @@ final class FrameGenerator {
     /// That strip is generated but thrown away, because flow near a tile's edge has nothing beyond it to match.
     static let tileMargin = 64
 
+    /// Interpolation engine mode:
+    /// - `.fast`: Apple `VTLowLatencyFrameInterpolation` (lowest latency; 4-tile feathered on macOS 26.6 at 1080p).
+    /// - `.quality`: Apple `VTFrameRateConversion` (full-frame untiled 1080p optical-flow + occlusion ML, zero seams).
+    enum QualityMode: Int, CaseIterable {
+        case fast = 0, quality = 1
+        var label: String { self == .fast ? "fast" : "quality" }
+    }
+
     private(set) var width = 0, height = 0
     /// True when each frame is generated as four overlapping tiles (see `start`).
     private(set) var tiled = false
+    /// True when running full-frame untiled `VTFrameRateConversion`.
+    private(set) var usingFRC = false
     /// Off (`--no-tiles`): skip tiling and shrink the frame instead. For comparing the two.
     var allowTiles = true
-    /// Generated frames between each pair of real ones: 1 (30 -> 60 fps) or 3 (30 -> 120 fps). Takes effect on
-    /// the next `start`. With 3 the frame is never tiled: measured on the M4, three frames per pair took 38.6 ms
-    /// over four 1080p tiles, more than the 33 ms between real frames, against 9.9 ms at 720p.
+    /// Fast (low-latency) vs Quality (untiled 1080p `VTFrameRateConversion`). Takes effect on the next `start`.
+    var qualityMode: QualityMode = .fast
+    /// Generated frames between each pair of real ones: 1 (30 -> 60 fps) or 3 (30 -> 120 fps).
     var framesBetween = 1
     private var processor: VTFrameProcessor?
+    private var frcSequential = false
     private var sourcePool: CVPixelBufferPool?, outputPool: CVPixelBufferPool?   // full frame size (4:2:0)
     private var tileSrcPool: CVPixelBufferPool?, tileOutPool: CVPixelBufferPool?  // tile size, tiled mode only
     private var raw422Pool: CVPixelBufferPool?
@@ -51,6 +62,7 @@ final class FrameGenerator {
     /// this probing there.)
     func start(width w: Int, height h: Int) -> Bool {
         stop()
+        if qualityMode == .quality, framesBetween == 1, startFRC(width: w, height: h) { return true }
         if let (p, cfg, sw) = openSession(width: w, height: h, steps: 16) {
             width = sw; height = h; processor = p
             sourcePool = makePool(cfg.sourcePixelBufferAttributes, sw, h)
@@ -63,6 +75,23 @@ final class FrameGenerator {
         guard k < 1 else { return false }
         return start(width: Int(Double(w) * k + 1e-6) / 16 * 16, height: Int(Double(h) * k + 1e-6) / 2 * 2)
     }
+
+    private func startFRC(width w: Int, height h: Int) -> Bool {
+        guard VTFrameRateConversionConfiguration.isSupported,
+              let cfg = VTFrameRateConversionConfiguration(frameWidth: w, frameHeight: h, usePrecomputedFlow: false,
+                                                           qualityPrioritization: .normal, revision: .revision1) else { return false }
+        let p = VTFrameProcessor()
+        guard (try? p.startSession(configuration: cfg)) != nil else { return false }
+        width = w; height = h; processor = p; usingFRC = true; frcSequential = false
+        sourcePool = makePool(cfg.sourcePixelBufferAttributes, w, h)
+        outputPool = makePool(cfg.destinationPixelBufferAttributes, w, h)
+        if trialRun() { frcSequential = false; return true }
+        stop()
+        return false
+    }
+
+    /// Resets sequential motion history (call on scene cuts so FRC starts fresh).
+    func resetTemporalState() { frcSequential = false }
 
     private func startTiled(width w: Int, height h: Int) -> Bool {
         let midX = w / 4 * 2, midY = h / 4 * 2      // seams, kept even for the half-size colour plane
@@ -108,7 +137,7 @@ final class FrameGenerator {
     func stop() {
         processor?.endSession()
         processor = nil; sourcePool = nil; outputPool = nil; tileSrcPool = nil; tileOutPool = nil; raw422Pool = nil; raw422Format = 0
-        tiled = false; tiles = []
+        tiled = false; usingFRC = false; frcSequential = false; tiles = []
     }
 
     /// A new, uninitialised frame buffer in the layout the interpolator reads (4:2:0 bi-planar, video range).
@@ -205,6 +234,13 @@ final class FrameGenerator {
     func interpolate(previous: CVPixelBuffer, at tPrev: Double, current: CVPixelBuffer, at tCur: Double) -> (frames: [CVPixelBuffer], seconds: Double)? {
         guard let processor, let pool = outputPool, let out = newBuffer(pool) else { return nil }
         let t0 = hostNow()
+        if usingFRC {
+            let outs = [out] + (1..<max(1, framesBetween)).compactMap { _ in newBuffer(pool) }
+            guard outs.count == framesBetween else { return nil }
+            let ok = Self.runFRC(processor, previous, tPrev, current, tCur, outs, sequential: frcSequential)
+            frcSequential = ok
+            return (ok ? outs : [], hostNow() - t0)
+        }
         guard tiled else {
             let outs = [out] + (1..<max(1, framesBetween)).compactMap { _ in newBuffer(pool) }
             guard outs.count == framesBetween else { return nil }
@@ -358,6 +394,25 @@ final class FrameGenerator {
     /// One interpolation into every buffer of `out` (evenly spaced points), waited for. True on success.
     private static func run(_ p: VTFrameProcessor, _ prev: CVPixelBuffer, _ tPrev: Double, _ cur: CVPixelBuffer, _ tCur: Double, _ out: [CVPixelBuffer]) -> Bool {
         guard let params = params(prev, tPrev, cur, tCur, out) else { return false }
+        let sem = DispatchSemaphore(value: 0)
+        var err: Error?
+        p.process(parameters: params, completionHandler: { _, e in err = e; sem.signal() })
+        sem.wait()
+        return err == nil
+    }
+
+    /// Full-frame untiled `VTFrameRateConversion` interpolation.
+    private static func runFRC(_ p: VTFrameProcessor, _ prev: CVPixelBuffer, _ tPrev: Double, _ cur: CVPixelBuffer, _ tCur: Double, _ out: [CVPixelBuffer], sequential: Bool) -> Bool {
+        guard let pf = VTFrameProcessorFrame(buffer: prev, presentationTimeStamp: CMTime(seconds: tPrev, preferredTimescale: 90000)),
+              let cf = VTFrameProcessorFrame(buffer: cur, presentationTimeStamp: CMTime(seconds: tCur, preferredTimescale: 90000)),
+              case let phases = (1...out.count).map({ Float($0) / Float(out.count + 1) }),
+              case let ofs = zip(out, phases).compactMap({ VTFrameProcessorFrame(buffer: $0, presentationTimeStamp: CMTime(seconds: tPrev + (tCur - tPrev) * Double($1), preferredTimescale: 90000)) }),
+              ofs.count == out.count,
+              let params = VTFrameRateConversionParameters(sourceFrame: pf, nextFrame: cf, opticalFlow: nil,
+                                                           interpolationPhase: phases,
+                                                           submissionMode: sequential ? .sequential : .random,
+                                                           destinationFrames: ofs)
+        else { return false }
         let sem = DispatchSemaphore(value: 0)
         var err: Error?
         p.process(parameters: params, completionHandler: { _, e in err = e; sem.signal() })

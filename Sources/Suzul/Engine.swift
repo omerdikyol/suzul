@@ -11,6 +11,10 @@ final class Engine {
     let upscaler: Upscaler?
     let display: MetalDisplay?
     let captureQueue = DispatchQueue(label: "suzul.capture", qos: .userInteractive)
+    /// Dedicated GPU queue so upscaling/colour grading overlaps with the next frame's Neural Engine interpolation.
+    private let upscaleQueue = DispatchQueue(label: "suzul.upscale", qos: .userInteractive)
+    private let upscaleSem = DispatchSemaphore(value: 2)
+    private var pipelineGen: UInt64 = 0
 
     /// The size frames are processed at (at most 1920x1080).
     var width: Int { generator.width }
@@ -110,6 +114,8 @@ final class Engine {
         card?.stop(); card = nil
         if let a = awake { ProcessInfo.processInfo.endActivity(a); awake = nil }
         synthTimer?.cancel(); synthTimer = nil
+        lock.lock(); pipelineGen &+= 1; lock.unlock()
+        upscaleQueue.sync {}
         display?.clear()
     }
 
@@ -118,6 +124,8 @@ final class Engine {
         guard FrameGenerator.isSupported else { throw EngineError("Apple's frame interpolator is not available on this Mac. It needs macOS 26 or later on Apple silicon.") }
         ingestLock.lock(); defer { ingestLock.unlock() }
         os_unfair_lock_lock(&slotLock); slot = nil; os_unfair_lock_unlock(&slotLock)
+        lock.lock(); pipelineGen &+= 1; lock.unlock()
+        upscaleQueue.sync {}
         prev = nil; lastSched = 0; readyHist.removeAll(); repeats.reset(); stillGuard.reset()
         display?.clear()
         guard generator.start(width: w, height: h) else { throw EngineError("the interpolator would not accept any size near \(w)x\(h)") }
@@ -194,7 +202,7 @@ final class Engine {
 
         var mids: [CVPixelBuffer] = []
         let cut = prev.map { RepeatDetector.isCut($0, cur, diff: diff) } ?? false
-        if cut { lock.lock(); nCut += 1; lock.unlock(); stillGuard.reset() }
+        if cut { lock.lock(); nCut += 1; lock.unlock(); stillGuard.reset(); generator.resetTemporalState() }
         // Pass capture timestamps (prevCap, cap) rather than jittery arrival times.
         if genOn, !cut, let p = prev, gap < 0.12, gap > 0.022,
            let r = generator.interpolate(previous: p, at: prevCap, current: cur, at: cap) {
@@ -205,60 +213,74 @@ final class Engine {
         }
         prev = cur; prevArrive = now; prevCap = cap
 
-        // Unified 16-bit float Metal color, MetalFX upscaling, post-upscale CAS, and EDR grading.
-        guard let up = upscaler, let disp = display else { return }
-        lock.lock(); let ow = outW, oh = outH, cfg = _pictureConfig; lock.unlock()
-        let tUp = hostNow()
+        // Hand off to the GPU upscale/colour queue so the Neural Engine can start the next pair immediately.
+        lock.lock()
+        let ow = outW, oh = outH, cfg = _pictureConfig, genTag = pipelineGen
+        lock.unlock()
         let frames = mids + [curDisplay]
-        up.config = cfg
-        let done = up.process(frames, outW: ow, outH: oh, upscale: upscaleOn)
-        var midTex: [MTLTexture] = []
-        var failed = 0
-        for i in mids.indices {
-            if let t = done[i] { midTex.append(t) } else { failed += 1 }
-        }
-        guard let curTex = done[frames.count - 1] else {
-            lock.lock(); upMs.append((hostNow() - tUp) * 1000); nUpFail += failed + 1; lock.unlock()
-            return
-        }
-        lock.lock(); upMs.append((hostNow() - tUp) * 1000); nUpFail += failed; nGen += midTex.count; lock.unlock()
+        let midCount = mids.count
+        let snapGenOn = genOn, snapEven = evenPacing, snapUpscale = upscaleOn
+        let snapInterval = interval, snapFramesBetween = generator.framesBetween
 
-        if !genOn {
-            disp.enqueue(MetalDisplay.Item(texture: curTex, due: 0, capturedAt: cap, kind: "R"))
-        } else if evenPacing {
-            let n = Double(generator.framesBetween), share = n / (n + 1)
-            let lead = min(max(interval * share, 1.0 / 240.0), 0.1 * share)
-            let ready = hostNow() - cap
-            if ready > 0, ready < 0.2 {
-                readyHist.append(ready); if readyHist.count > 60 { readyHist.removeFirst() }
-                let v = readyHist.sorted(); readyEst = v[min(v.count - 1, Int(Double(v.count) * 0.90))]
+        upscaleSem.wait()
+        upscaleQueue.async { [weak self] in
+            guard let self else { return }
+            defer { self.upscaleSem.signal() }
+            self.lock.lock()
+            let valid = (self.pipelineGen == genTag)
+            self.lock.unlock()
+            guard valid, let up = self.upscaler, let disp = self.display else { return }
+
+            let tUp = hostNow()
+            up.config = cfg
+            let done = up.process(frames, outW: ow, outH: oh, upscale: snapUpscale)
+            var midTex: [MTLTexture] = []
+            var failed = 0
+            for i in 0..<midCount {
+                if let t = done[i] { midTex.append(t) } else { failed += 1 }
             }
-            latency += ((readyEst + 0.004 + lead) - latency) * 0.1
-            var tReal = cap + latency
-            var floor = max(hostNow(), lastSched + 0.004)
-            for (k, tex) in midTex.enumerated() {
-                let want = tReal - min(gap, 0.1) * (1 - Double(k + 1) / Double(midTex.count + 1))
-                if want < floor - 0.001 { lock.lock(); nLateGen += 1; lock.unlock() }
-                let tM = max(want, floor)
-                // If a generated frame is so late it would display for < 5 ms before the real frame, skip it to avoid a double-flash.
-                if tReal - tM < 0.005 && midTex.count == 1 {
-                    continue
+            guard let curTex = done[frames.count - 1] else {
+                self.lock.lock(); self.upMs.append((hostNow() - tUp) * 1000); self.nUpFail += failed + 1; self.lock.unlock()
+                return
+            }
+            self.lock.lock(); self.upMs.append((hostNow() - tUp) * 1000); self.nUpFail += failed; self.nGen += midTex.count; self.lock.unlock()
+
+            if !snapGenOn {
+                disp.enqueue(MetalDisplay.Item(texture: curTex, due: 0, capturedAt: cap, kind: "R"))
+            } else if snapEven {
+                let n = Double(snapFramesBetween), share = n / (n + 1)
+                let lead = min(max(snapInterval * share, 1.0 / 240.0), 0.1 * share)
+                let ready = hostNow() - cap
+                if ready > 0, ready < 0.2 {
+                    self.readyHist.append(ready); if self.readyHist.count > 60 { self.readyHist.removeFirst() }
+                    let v = self.readyHist.sorted(); self.readyEst = v[min(v.count - 1, Int(Double(v.count) * 0.90))]
                 }
-                disp.enqueue(MetalDisplay.Item(texture: tex, due: tM, capturedAt: nil, kind: "G"))
-                floor = tM + 0.006
+                self.latency += ((self.readyEst + 0.004 + lead) - self.latency) * 0.1
+                var tReal = cap + self.latency
+                var floor = max(hostNow(), self.lastSched + 0.004)
+                for (k, tex) in midTex.enumerated() {
+                    let want = tReal - min(gap, 0.1) * (1 - Double(k + 1) / Double(midTex.count + 1))
+                    if want < floor - 0.001 { self.lock.lock(); self.nLateGen += 1; self.lock.unlock() }
+                    let tM = max(want, floor)
+                    if tReal - tM < 0.005 && midTex.count == 1 {
+                        continue
+                    }
+                    disp.enqueue(MetalDisplay.Item(texture: tex, due: tM, capturedAt: nil, kind: "G"))
+                    floor = tM + 0.006
+                }
+                tReal = max(tReal, floor)
+                disp.enqueue(MetalDisplay.Item(texture: curTex, due: tReal, capturedAt: cap, kind: "R"))
+                self.lastSched = tReal
+            } else if !midTex.isEmpty {
+                let base = hostNow()
+                let step = min(max(snapInterval / Double(midTex.count + 1), 1.0 / 240.0), 1.0 / 30.0)
+                for (k, tex) in midTex.enumerated() {
+                    disp.enqueue(MetalDisplay.Item(texture: tex, due: base + step * Double(k), capturedAt: nil, kind: "G"))
+                }
+                disp.enqueue(MetalDisplay.Item(texture: curTex, due: base + step * Double(midTex.count), capturedAt: cap, kind: "R"))
+            } else {
+                disp.enqueue(MetalDisplay.Item(texture: curTex, due: 0, capturedAt: cap, kind: "R"))
             }
-            tReal = max(tReal, floor)
-            disp.enqueue(MetalDisplay.Item(texture: curTex, due: tReal, capturedAt: cap, kind: "R"))
-            lastSched = tReal
-        } else if !midTex.isEmpty {
-            let base = hostNow()
-            let step = min(max(interval / Double(midTex.count + 1), 1.0 / 240.0), 1.0 / 30.0)
-            for (k, tex) in midTex.enumerated() {
-                disp.enqueue(MetalDisplay.Item(texture: tex, due: base + step * Double(k), capturedAt: nil, kind: "G"))
-            }
-            disp.enqueue(MetalDisplay.Item(texture: curTex, due: base + step * Double(midTex.count), capturedAt: cap, kind: "R"))
-        } else {
-            disp.enqueue(MetalDisplay.Item(texture: curTex, due: 0, capturedAt: cap, kind: "R"))
         }
     }
 

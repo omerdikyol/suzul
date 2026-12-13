@@ -38,8 +38,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private let defaults = UserDefaults.standard
 
     private enum Key {
-        static let gen = "frameGeneration", upscale = "upscaler", sharpen = "sharpen", sharpenLevel = "sharpenLevel", contrast = "contrastLevel", colour = "colourLevel", hdr = "hdrLevel", colorRange = "colorRange", colorSpace = "colorSpace", gammaMode = "gammaMode", cadence = "cadenceMode", fps120 = "fps120", volume = "volume", hud = "hudProtection", muted = "muted", turbo = "turbo", even = "evenPacing", display = "showDisplay", detail = "detailedStats", device = "deviceID", hudLow = "hudShowLow", hudCorner = "hudCorner", setupDone = "setupDone", onboarding = "showOnboarding", autoUpdate = "checkForUpdates", lastUpdateCheck = "lastUpdateCheck", knownUpdate = "knownUpdate"
-        static let all = [gen, upscale, sharpen, sharpenLevel, contrast, colour, hdr, colorRange, colorSpace, gammaMode, cadence, fps120, volume, hud, muted, turbo, even, display, detail, device, hudLow, hudCorner, setupDone]
+        static let gen = "frameGeneration", genQuality = "genQuality", upscale = "upscaler", sharpen = "sharpen", sharpenLevel = "sharpenLevel", contrast = "contrastLevel", colour = "colourLevel", hdr = "hdrLevel", colorRange = "colorRange", colorSpace = "colorSpace", gammaMode = "gammaMode", cadence = "cadenceMode", fps120 = "fps120", volume = "volume", hud = "hudProtection", muted = "muted", turbo = "turbo", even = "evenPacing", display = "showDisplay", detail = "detailedStats", device = "deviceID", hudLow = "hudShowLow", hudCorner = "hudCorner", setupDone = "setupDone", onboarding = "showOnboarding", autoUpdate = "checkForUpdates", lastUpdateCheck = "lastUpdateCheck", knownUpdate = "knownUpdate"
+        static let all = [gen, genQuality, upscale, sharpen, sharpenLevel, contrast, colour, hdr, colorRange, colorSpace, gammaMode, cadence, fps120, volume, hud, muted, turbo, even, display, detail, device, hudLow, hudCorner, setupDone]
     }
     private static let noCard = "No capture card found.\n\nPlug in a USB HDMI capture card. It will start by itself."
 
@@ -58,7 +58,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             for k in Key.all where defaults.object(forKey: k) == nil { if let v = old.object(forKey: k) { defaults.set(v, forKey: k) } }
             defaults.set(true, forKey: "importedOldSettings")
         }
-        defaults.register(defaults: [Key.gen: true, Key.upscale: true, Key.sharpen: true, Key.sharpenLevel: 2, Key.contrast: 0, Key.colour: 0, Key.hdr: 0, Key.colorRange: 0, Key.colorSpace: 0, Key.gammaMode: 0, Key.cadence: 0, Key.fps120: false, Key.volume: 1.0, Key.hud: true, Key.muted: false, Key.turbo: true, Key.even: true, Key.display: true, Key.detail: false, Key.hudLow: true, Key.hudCorner: 0, Key.autoUpdate: true])
+        defaults.register(defaults: [Key.gen: true, Key.genQuality: 0, Key.upscale: true, Key.sharpen: true, Key.sharpenLevel: 2, Key.contrast: 0, Key.colour: 0, Key.hdr: 0, Key.colorRange: 0, Key.colorSpace: 0, Key.gammaMode: 0, Key.cadence: 0, Key.fps120: false, Key.volume: 1.0, Key.hud: true, Key.muted: false, Key.turbo: true, Key.even: true, Key.display: true, Key.detail: false, Key.hudLow: true, Key.hudCorner: 0, Key.autoUpdate: true])
         engine.genOn = defaults.bool(forKey: Key.gen) && !options.has("--no-gen")
         engine.upscaleOn = defaults.bool(forKey: Key.upscale) && !options.has("--no-upscale")
         engine.turbo = defaults.bool(forKey: Key.turbo) && !options.has("--no-turbo")
@@ -67,6 +67,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         applyPicture()
         engine.cadenceMode = RepeatDetector.CadenceMode(rawValue: level(Key.cadence, 2)) ?? .auto
         engine.stillGuardOn = defaults.bool(forKey: Key.hud)
+        engine.generator.qualityMode = FrameGenerator.QualityMode(rawValue: level(Key.genQuality, 2)) ?? .fast
         engine.generator.framesBetween = defaults.bool(forKey: Key.fps120) || options.has("--120fps") ? 3 : 1
         engine.generator.allowTiles = !options.has("--no-tiles")
         engine.evenPacing = defaults.bool(forKey: Key.even) && options.value("--pacing") != "immediate"
@@ -246,7 +247,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             applyVolume()
             log("capture device: " + c.summary)
             log("modes offered: " + CardSource.formats(of: device).map { $0.description }.joined(separator: " | "))
-            log("processing at \(engine.width)x\(engine.height)\(engine.generator.tiled ? " in 4 tiles" : ""), \(engine.generator.framesBetween + 1)x frame rate")
+            let modeTag = engine.generator.usingFRC ? " (quality, untiled)" : (engine.generator.tiled ? " in 4 tiles" : "")
+            log("processing at \(engine.width)x\(engine.height)\(modeTag), \(engine.generator.framesBetween + 1)x frame rate")
             if c.summary.contains("COMPRESSED") { log("warning: this device only offers compressed video at its best mode; expect extra delay") }
             let link = UsbLink.of(uniqueID: device.uniqueID)
             if let link { log("connection: " + link.summary) }
@@ -436,10 +438,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         if let s = lastStats {
             m.real = s.real; m.shown = s.shown; m.low1 = s.low1Fps; m.delayMs = s.delayMs; m.genMs = s.generateMs
         }
-        m.size = engine.width > 0 ? "\(engine.width)×\(engine.height)\(engine.generator.tiled ? " tiled" : "")" : ""
+        let modeBadge = engine.generator.usingFRC ? " quality" : (engine.generator.tiled ? " tiled" : "")
+        m.size = engine.width > 0 ? "\(engine.width)×\(engine.height)\(modeBadge)" : ""
         m.frameTimes = engine.recentFrameTimes(180)
         m.ticks = engine.recentCadence().map { DrawerModel.Tick(at: $0.at, real: $0.real) }; m.tickNow = hostNow()
-        m.frameGen = engine.genOn; m.fps120 = engine.generator.framesBetween == 3; m.hudProtection = engine.stillGuardOn
+        m.frameGen = engine.genOn; m.genQuality = level(Key.genQuality, 2); m.fps120 = engine.generator.framesBetween == 3; m.hudProtection = engine.stillGuardOn
         m.cadence = level(Key.cadence, 2)
         m.fastGen = engine.turbo; m.evenPacing = engine.evenPacing; m.upscaler = engine.upscaleOn
         m.sharpen = level(Key.sharpenLevel, 4); m.contrast = level(Key.contrast, 3); m.colour = level(Key.colour, 3); m.hdr = level(Key.hdr, 3)
@@ -464,6 +467,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private func drawerChange(_ c: DrawerModel.Change) {
         switch c {
         case .frameGen(let b): if engine.genOn != b { toggleGen() }
+        case .genQuality(let n):
+            let m = FrameGenerator.QualityMode(rawValue: n) ?? .fast
+            if engine.generator.qualityMode != m {
+                defaults.set(n, forKey: Key.genQuality)
+                engine.generator.qualityMode = m
+                hud.say("Frame gen: \(m.label)\(m == .quality ? " (untiled 1080p)" : "")")
+                if activeDevice != nil { restartDevice() }
+            }
         case .fps120(let b): if (engine.generator.framesBetween == 3) != b { toggle120() }
         case .hudProtection(let b): if engine.stillGuardOn != b { toggleHud() }
         case .cadence(let n):

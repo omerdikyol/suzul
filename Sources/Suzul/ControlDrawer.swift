@@ -15,7 +15,7 @@ final class DrawerModel: ObservableObject {
         var link: UsbLink? = nil
     }
     enum Change {
-        case frameGen(Bool), fps120(Bool), hudProtection(Bool), cadence(Int), fastGen(Bool), evenPacing(Bool)
+        case frameGen(Bool), genQuality(Int), fps120(Bool), hudProtection(Bool), cadence(Int), fastGen(Bool), evenPacing(Bool)
         case upscaler(Bool), sharpen(Int), contrast(Int), colour(Int), hdr(Int), colorRange(Int), colorSpace(Int), gammaMode(Int)
         case muted(Bool), volume(Double)
         case showCounter(Bool), showLow(Bool), showDetail(Bool), corner(Int)
@@ -37,6 +37,7 @@ final class DrawerModel: ObservableObject {
     @Published var tickNow = 0.0
     // Settings.
     @Published var frameGen = true
+    @Published var genQuality = 0
     @Published var fps120 = false
     @Published var hudProtection = true
     @Published var cadence = 0
@@ -97,6 +98,7 @@ struct ControlDrawer: View {
                 VStack(alignment: .leading, spacing: 24) {
                     section("Motion") {
                         switchRow("wand.and.rays", "Frame generation", "G", bind(\.frameGen, Change.frameGen), Help.frameGen)
+                        choiceRow("sparkles", "Quality", nil, ["fast", "quality"], bind(\.genQuality, Change.genQuality), Help.genQuality)
                         switchRow("forward", "120 fps", "H", bind(\.fps120, Change.fps120), Help.fps120)
                         switchRow("text.viewfinder", "HUD protection", "P", bind(\.hudProtection, Change.hudProtection), Help.hudProtection)
                         choiceRow("metronome", "Cadence", nil, ["auto", "30 fps lock"], bind(\.cadence, Change.cadence), Help.cadence)
@@ -740,6 +742,8 @@ enum Help {
 
     static let frameGen = Entry(title: "Frame generation", short: "Makes a new frame between every two real ones: 30 fps becomes 60.",
         long: "Makes the frame halfway between every two real frames, so a 30 fps game reaches the screen at 60 fps. Adds about 30 ms of delay. Off shows the console's frames as they are.")
+    static let genQuality = Entry(title: "Quality", short: "Fast (lowest lag) vs Quality (full-frame untiled 1080p, zero seams).",
+        long: "Fast uses Apple's low-latency interpolator (4 feathered tiles at 1080p on macOS 26.6, ~16 ms). Quality uses Apple's full-frame VTFrameRateConversion optical-flow + occlusion ML engine in a single untiled 1080p pass (~24 ms): zero tile seams and cleaner fast motion.")
     static let fps120 = Entry(title: "120 fps", short: "Three generated frames per pair: 30 becomes 120, at 720p.",
         long: "Generates three frames between each pair instead of one, for 120 fps. To fit in time on this Mac it runs at 720p, so the picture is softer, and it adds about 10 ms more delay. Set your screen to 120 Hz for it. Changing it restarts the picture for a moment.")
     static let hudProtection = Entry(title: "HUD protection", short: "Keeps still HUD text, crosshair and bars sharp in generated frames.",
@@ -785,7 +789,7 @@ enum Help {
     static let graph = "Time between frames reaching your screen, newest on the right. Even low bars are smooth; tall amber or red bars are stutters."
 
     static let groups: [(String, [Entry])] = [
-        ("Motion", [frameGen, fps120, hudProtection, cadence]),
+        ("Motion", [frameGen, genQuality, fps120, hudProtection, cadence]),
         ("Picture", [upscaler, sharpening, contrast, colour, hdr, colorRange, colorSpace, gammaMode]),
         ("Sound and display", [sound, counter, low1, detail, corner]),
         ("Advanced", [fastGen, pacing]),
