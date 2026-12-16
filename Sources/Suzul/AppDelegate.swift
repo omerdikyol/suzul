@@ -103,7 +103,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in self?.checkForUpdate(manual: false) }
     }
 
-    func applicationWillTerminate(_ n: Notification) { engine?.stop(); engine?.display?.stop() }
+    func applicationWillTerminate(_ n: Notification) { engine?.stop(); engine?.display?.stop(); card?.audioOut?.stop() }     // audioOut: closes the --record-audio files
     func applicationShouldTerminateAfterLastWindowClosed(_ s: NSApplication) -> Bool { true }
 
     private func openLog() {
@@ -237,6 +237,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             }
             _ = await AVCaptureDevice.requestAccess(for: .audio)     // for the card's sound; video still works if refused
             let c = CardSource()
+            c.audioBufferFrames = options.value("--audio-buffer").flatMap { Int($0) }
+            c.recordAudioTo = options.value("--record-audio").map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }
             do { try engine.start(card: c, device: device) } catch {
                 activeDevice = nil; card = nil
                 showMessage("Could not start \(device.localizedName):\n\(error.localizedDescription)")
@@ -295,7 +297,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         guard activeDevice != nil || options.has("--selftest") else { return }
         let s = engine.takeStats()
         hud.update(s); lastStats = s
-        log(s.line)
+        log(s.line + (card?.audioOut?.takeStats() ?? ""))
         checkSignal(s)
         if options.has("--selftest") { selfTestSeconds += 1; if selfTestSeconds >= Int(options.value("--selftest-seconds") ?? "") ?? 6 { NSApp.terminate(nil) } }
     }
@@ -367,6 +369,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         case "-": volumeDown()
         case "=", "+": volumeUp()
         case "s": toggleDisplay()
+        case "m": markCrackle()
         case "f": toggleGameMode()
         default: return false
         }
@@ -590,6 +593,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let v = min(1, max(0, ((volumeLevel + d) * 10).rounded() / 10))
         defaults.set(v, forKey: Key.volume); defaults.set(false, forKey: Key.muted); applyVolume()
         hud.say("Volume \(Int((v * 100).rounded()))%")
+    }
+    /// M: "I hear a crackle now". Logs where that is in the two recordings (see `--record-audio`).
+    private func markCrackle() {
+        guard let m = card?.audioOut?.marker() else { hud.say("Not recording sound (--record-audio <folder>)"); return }
+        log("crackle heard at \(m)"); hud.say("Crackle marked")
     }
     @objc private func volumeUp() { stepVolume(0.1) }
     @objc private func volumeDown() { stepVolume(-0.1) }

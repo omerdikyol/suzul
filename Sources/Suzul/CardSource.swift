@@ -15,6 +15,10 @@ final class CardSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     let session = AVCaptureSession()
     private weak var engine: Engine?
     private(set) var audioOut: DelayedAudio?
+    /// Where to record the card's sound and the played sound as WAV files (`--record-audio`), for finding clicks.
+    var recordAudioTo: URL?
+    /// Output device buffer size in frames to ask for (`--audio-buffer`).
+    var audioBufferFrames: Int?
     private(set) var summary = ""
 
     // MARK: Finding devices
@@ -109,7 +113,7 @@ final class CardSource: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
                 .first { Self.isSound($0, of: device) }
         if let a = audioDev, let ai = try? AVCaptureDeviceInput(device: a), session.canAddInput(ai) {
             session.addInput(ai)
-            let da = DelayedAudio(session: session) { [weak engine] in engine?.pictureDelay ?? 0 }
+            let da = DelayedAudio(session: session, delay: { [weak engine] in engine?.pictureDelay ?? 0 }, recordTo: recordAudioTo, bufferFrames: audioBufferFrames)
             let ao = AVCaptureAudioDataOutput(); ao.audioSettings = DelayedAudio.captureSettings
             ao.setSampleBufferDelegate(da, queue: da.queue)
             if session.canAddOutput(ao) { session.addOutput(ao); audioOut = da; summary += "; sound from \(a.localizedName), delayed to match the picture" }

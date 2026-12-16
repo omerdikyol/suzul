@@ -17,6 +17,8 @@ struct Options {
       --selftest-stress       restart the pipeline twice a second during the self-test
       --no-gen                start with frame generation off (not saved; for side-by-side comparisons)
       --mute                  no sound from this window (not saved)
+      --audio-buffer <frames> ask the speakers for a bigger audio buffer (e.g. 1024 or 2048) if sound crackles under load
+      --record-audio <dir>    write the card's sound and the played sound to WAV files there (M marks a crackle in the log)
       --no-upscale            start with the upscaler off
       --no-turbo              start with fast generation off (saves one CPU core, generation takes twice as long)
       --120fps                generate three frames per pair (30 -> 120 fps), at 720p; the H key switches it
