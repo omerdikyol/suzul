@@ -9,7 +9,7 @@ var v = OutputVolume(defaults: d, device: "earbuds")
 v.adopt()
 precondition(v.level == 0.15, "the old shared level goes to the first device")
 v.device = "speakers"
-precondition(v.level == 1, "a new device starts at full")
+precondition(v.level == 0.15, "a new device takes the level last set, not full")
 v.level = 0.8
 v.device = "earbuds"
 precondition(v.level == 0.15, "changing the speakers leaves the earbuds alone")

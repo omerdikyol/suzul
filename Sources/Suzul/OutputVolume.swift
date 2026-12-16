@@ -3,6 +3,9 @@ import Foundation
 
 /// The volume, remembered per output device: 15% is right for earbuds and close to silent on laptop speakers, and
 /// with one shared level a bluetooth connect or disconnect sounded like the sound had gone.
+/// Known limit: keyed on the system's default output, which is where AVAudioEngine goes for bluetooth but not always
+/// (it stayed on the speakers when an aggregate device was the default). If that bites, key on
+/// `engine.outputNode.auAudioUnit.deviceID`, reported from DelayedAudio's configuration-change handler.
 struct OutputVolume {
     static let key = "volumeByOutput"
     let defaults: UserDefaults
@@ -11,9 +14,8 @@ struct OutputVolume {
     var level: Double {
         get {
             let saved = defaults.dictionary(forKey: Self.key) as? [String: Double] ?? [:]
-            // Before anything is saved per device, the old shared level stands. After that, a new device starts at full.
-            if saved.isEmpty || device == nil { return defaults.double(forKey: "volume") }
-            return saved[device!] ?? 1
+            // A device with nothing saved takes the level last set anywhere: jumping to full in headphones would hurt.
+            return device.flatMap { saved[$0] } ?? defaults.double(forKey: "volume")
         }
         nonmutating set {
             defaults.set(newValue, forKey: "volume")
