@@ -36,6 +36,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private var statsTimer: Timer?, layoutTimer: Timer?
     private let sourceMenu = NSMenu(title: "Source")
     private let defaults = UserDefaults.standard
+    private var outputVolume = OutputVolume(defaults: .standard, device: OutputVolume.defaultDevice())
 
     private enum Key {
         static let gen = "frameGeneration", genQuality = "genQuality", upscale = "upscaler", sharpen = "sharpen", sharpenLevel = "sharpenLevel", contrast = "contrastLevel", colour = "colourLevel", hdr = "hdrLevel", colorRange = "colorRange", colorSpace = "colorSpace", gammaMode = "gammaMode", cadence = "cadenceMode", fps120 = "fps120", volume = "volume", hud = "hudProtection", muted = "muted", turbo = "turbo", even = "evenPacing", display = "showDisplay", detail = "detailedStats", device = "deviceID", hudLow = "hudShowLow", hudCorner = "hudCorner", setupDone = "setupDone", onboarding = "showOnboarding", autoUpdate = "checkForUpdates", lastUpdateCheck = "lastUpdateCheck", knownUpdate = "knownUpdate"
@@ -98,6 +99,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         // A capture session does not always come back by itself after the Mac sleeps or the card hiccups.
         nc.addObserver(self, selector: #selector(restartDevice), name: AVCaptureSession.runtimeErrorNotification, object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(restartDevice), name: NSWorkspace.didWakeNotification, object: nil)
+        outputVolume.adopt()
+        OutputVolume.watch { [weak self] in MainActor.assumeIsolated { self?.outputChanged() } }
         startPreferredDevice()
         restoreKnownUpdate()
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in self?.checkForUpdate(manual: false) }
@@ -497,7 +500,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         case .colorSpace(let n): defaults.set(n, forKey: Key.colorSpace); applyPicture()
         case .gammaMode(let n): defaults.set(n, forKey: Key.gammaMode); applyPicture()
         case .muted(let b): if muted != b { toggleSound() }
-        case .volume(let v): defaults.set(v, forKey: Key.volume); defaults.set(false, forKey: Key.muted); applyVolume()
+        case .volume(let v): outputVolume.level = v; defaults.set(false, forKey: Key.muted); applyVolume()
         case .showCounter(let b): if hud.visible != b { toggleDisplay() }
         case .showLow(let b): hud.showLow = b; defaults.set(b, forKey: Key.hudLow); if let s = lastStats { hud.update(s) }
         case .showDetail(let b): if hud.detailed != b { toggleDetail() }
@@ -578,8 +581,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         if !hud.visible { hud.say("Display hidden (S to show)") }
     }
     @objc private func toggleDetail() { hud.detailed.toggle(); defaults.set(hud.detailed, forKey: Key.detail) }
-    // Sound: a level (0-100%, 10% steps) and mute, both remembered. Changing the level unmutes.
-    private var volumeLevel: Double { defaults.double(forKey: Key.volume) }
+    // Sound: a level (0-100%, 10% steps, one per output device) and mute, both remembered. Changing the level unmutes.
+    private var volumeLevel: Double { outputVolume.level }
+    private func outputChanged() {
+        let uid = OutputVolume.defaultDevice()
+        guard uid != outputVolume.device else { return }
+        outputVolume.device = uid
+        log("sound output \(uid ?? "none")"); applyVolume()
+    }
     private var muted: Bool { defaults.bool(forKey: Key.muted) }
     private func applyVolume() {
         guard let a = card?.audioOut else { return }
@@ -593,7 +602,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
     private func stepVolume(_ d: Double) {
         let v = min(1, max(0, ((volumeLevel + d) * 10).rounded() / 10))
-        defaults.set(v, forKey: Key.volume); defaults.set(false, forKey: Key.muted); applyVolume()
+        outputVolume.level = v; defaults.set(false, forKey: Key.muted); applyVolume()
         hud.say("Volume \(Int((v * 100).rounded()))%")
     }
     /// M: "I hear a crackle now". Logs where that is in the two recordings (see `--record-audio`).
