@@ -411,7 +411,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         if gameMode { gameMode = false; setSidebar(visible: sidebarWanted); setMaximizeLook() }
     }
     /// The maximize button shows while the mouse moves over the game and fades 2 s after it stops (not while the
-    /// pointer is on the button). In game-only mode the pointer hides with it.
+    /// pointer is on the button). In full screen the pointer hides with it while it is over the game (not the
+    /// sidebar), until the mouse moves again.
     private func mouseMovedOverGame() {
         NSAnimationContext.runAnimationGroup { $0.duration = 0.15; maximize.animator().alphaValue = 1; sidebarButton.animator().alphaValue = 1 }
         maximizeHide?.cancel()
@@ -420,7 +421,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             let mouse = self.window.mouseLocationOutsideOfEventStream
             if [self.maximize, self.sidebarButton].contains(where: { $0.bounds.contains($0.convert(mouse, from: nil)) }) { self.mouseMovedOverGame(); return }
             NSAnimationContext.runAnimationGroup { $0.duration = 0.4; self.maximize.animator().alphaValue = 0; self.sidebarButton.animator().alphaValue = 0 }
-            if self.gameMode { NSCursor.setHiddenUntilMouseMoves(true) }
+            let overGame = self.gameView.bounds.contains(self.gameView.convert(mouse, from: nil))
+            if overGame, self.gameMode || self.window.styleMask.contains(.fullScreen) { NSCursor.setHiddenUntilMouseMoves(true) }
         }
         maximizeHide = hide
         DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: hide)
