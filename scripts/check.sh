@@ -1,7 +1,6 @@
 #!/bin/zsh
 # Builds the app and runs every self-check that needs no capture card, network or window. Exit 0 = all passed.
-# Left out: check-tiles.sh (needs footage), check-update (asks GitHub), Suzul --selftest (opens a window),
-# check-hdr (does not compile: it still tests the HDR path from before SUZ-1, see SUZ-7).
+# Left out: check-tiles.sh (needs footage), check-update (asks GitHub), Suzul --selftest (opens a window).
 cd "$(dirname "$0")/.."
 OUT="$(mktemp -d)"; trap 'rm -rf "$OUT"' EXIT
 
@@ -20,5 +19,6 @@ check repeats      RepeatDetector "" "" &
 check usb          UsbLink        "" "" &
 check volume       OutputVolume   "" "" &
 check still        StillGuard     -O "" &
+check hdr          Upscaler       -O "" &
 wait
 [ ! -e "$OUT/failed" ]
