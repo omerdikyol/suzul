@@ -534,7 +534,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private static let sharpenLevels: [(String, Float)] = [("Off", 0), ("Light", 0.2), ("Medium", 0.5), ("Strong", 1)]
     private static let contrastLevels: [(String, Float)] = [("Normal", 0), ("More", 0.12), ("Much More", 0.25)]
     private static let colourLevels: [(String, Float)] = [("Normal", 1), ("More", 1.15), ("Much More", 1.3)]
-    /// HDR highlight expansion: white at about 600 nits (On) or 1000 nits (Strong). See Upscaler.hdrBoost.
+    /// HDR highlight expansion: white gains up to 3× (On) or 5× (Strong), rolled off to the screen's EDR headroom. See Upscaler.hdrBoost.
     private static let hdrLevels: [(String, Float)] = [("Off", 0), ("On", 2), ("Strong", 4)]
     private static let rangeLevels: [(String, PictureConfig.ColorRange)] = [("Auto", .auto), ("Limited (16–235)", .limited), ("Full (0–255)", .full)]
     private static let spaceLevels: [(String, PictureConfig.ColorSpace)] = [("Auto", .auto), ("BT.709", .bt709), ("BT.601", .bt601)]

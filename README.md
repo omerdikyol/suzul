@@ -88,7 +88,7 @@ evenly at 144 Hz.
    of real frames. Where macOS limits it to 1280×720 per pass, 1080p is generated as four overlapping tiles. At a
    cut to another shot nothing is generated, so you never see two unrelated pictures blended.
 4. **Picture.** A Metal shader converts the colours and applies sharpening, contrast and colour; MetalFX scales to
-   your screen; with HDR on, a last pass turns it into HDR10 for the screen's extra brightness.
+   your screen; with HDR on, a last pass brightens the highlights into the screen's extra brightness (EDR).
 5. **Pace.** Real and generated frames are shown at evenly spaced times on a fixed delay, so motion is even
    however long each step took. The sound is held back by the same amount.
 
